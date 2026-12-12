@@ -2197,9 +2197,24 @@ const DOMAIN_COLORS = [200, 30, 140, 280, 340, 60, 170, 250];
 // GenPept record (coded_by), fetches that nucleotide sequence, and returns it with the
 // coding start inside it. A small record (an mRNA) comes whole, so the UTRs are there
 // to cut from; a large one (a genome) comes as the coding pieces only.
+// Which genome the user picked for a WP_ protein, by protein accession.
+const groupChoice = new Map();
+
 async function loadProteinMap(id, doc) {
   const gp = await cachedFetch(`protein|${id}|gb|all`, () => efetch('protein', id, 'gp'));
-  const codedBy = gp.match(/\/coded_by="([^"]*)"/)?.[1];
+  let codedBy = gp.match(/\/coded_by="([^"]*)"/)?.[1];
+  let viaGroup = null;
+  if (!codedBy && /^WP_/.test(id)) {
+    // A WP_ protein is shared by many genomes; use the genome the user picked, else the first RefSeq one.
+    const rows = await cachedFetch(`ipg|${id}`, () => ipgLocations(id, 400)).catch(() => []);
+    const want = groupChoice.get(id);
+    const row = rows.find((r) => `${r.acc}:${r.start}` === want) || rows.find((r) => r.source === 'RefSeq') || rows[0];
+    if (row) {
+      const loc = `${row.acc}:${row.start}..${row.stop}`;
+      codedBy = row.strand === '-' ? `complement(${loc})` : loc;
+      viaGroup = { org: row.organism, assembly: row.assembly, rows, key: `${row.acc}:${row.start}` };
+    }
+  }
   if (!codedBy) return { error: 'This protein record does not say which nucleotide sequence encodes it (records from UniProt or PDB do not).' };
   const cb = parseCodedBy(codedBy);
   if (!cb) return { error: `The coding location “${codedBy.replace(/\s+/g, '')}” cannot be placed on one sequence.` };
@@ -2254,7 +2269,7 @@ async function loadProteinMap(id, doc) {
   let mismatches = 0;
   for (let i = 1; i < protein.length; i++) if (translated[i] !== protein[i] && protein[i] !== 'X') mismatches++;
   return {
-    protein, domains, others, dna, cdsStart, cb, whole, table, mismatches, origin, dir, hasFlank, rec,
+    viaGroup, protein, domains, others, dna, cdsStart, cb, whole, table, mismatches, origin, dir, hasFlank, rec,
     hasStop: /^(TAA|TAG|TGA)$/i.test(dna.slice(cdsStart + protein.length * 3, cdsStart + protein.length * 3 + 3)),
     checked: dna.length >= cdsStart + protein.length * 3 && table !== 4 && !/^(2|3|5|9|13|14|16|21|22|23|24|25)$/.test(String(table)),
   };
@@ -2338,6 +2353,11 @@ async function renderMap(body, id, safeId, isStale) {
       ${m.whole ? `The whole ${fmtN(dna.length)} nt record is loaded. Beyond its ends the sequence is genomic and not part of this mRNA.`
         : m.rec ? `The source record is large, so only the gene and ${fmtN(MAP_FLANK)} nt either side are loaded to start; moving the map past either end loads more, always keeping ${fmtN(MAP_FLANK)} nt ahead${cb.strand === '-' ? ' (shown as the reverse complement so the gene runs left to right)' : ''}.`
         : 'Only the coding sequence is shown; the source record is too large to show whole.'}</p>
+    ${m.viaGroup ? `<div class="notice">${esc(id)} is a RefSeq non-redundant protein shared by many genomes, so it has no single source record.
+      Pick the genome to show it in:
+      <select id="group-pick" aria-label="Genome">${m.viaGroup.rows.map((r) => `<option value="${esc(r.acc)}:${r.start}"${`${r.acc}:${r.start}` === m.viaGroup.key ? ' selected' : ''}>${esc(r.organism)} · ${esc(r.assembly)} · ${esc(r.acc)}</option>`).join('')}</select>
+      <span class="muted small">${fmtN(m.viaGroup.rows.length)} locations listed; the rest are in
+      <a href="${hashFor('/search', { db: 'ipg', term: id })}">Identical Protein Groups</a>.</span></div>` : ''}
     ${m.checked && m.mismatches > Math.max(2, L * 0.02)
       ? `<div class="notice">Translating this sequence gives ${m.mismatches} residues that differ from the protein. The genetic code or the coding location may not match, so check before ordering anything.</div>` : ''}
     <div class="map-toolbar" id="map-toolbar">
@@ -2370,6 +2390,11 @@ async function renderMap(body, id, safeId, isStale) {
     <div id="map-out"></div>
     <h3>Domains</h3>
     <div id="map-domains"></div>`;
+
+  $('#group-pick', body)?.addEventListener('change', (e) => {
+    groupChoice.set(id, e.target.value);
+    renderMap(body, id, safeId, isStale);
+  });
 
   // The selection and its downloads live in the sidebar, so they stay in view while the
   // map is zoomed and the domain table scrolled.

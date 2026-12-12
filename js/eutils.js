@@ -586,6 +586,34 @@ function parseCodedBy(value) {
   return { acc, strand: minus ? '-' : '+', parts: minus ? parts.reverse() : parts };
 }
 
+// Where a protein is encoded, for records that carry no /coded_by (RefSeq WP_ proteins
+// belong to a whole group of identical proteins). The group report can be megabytes, so
+// read just the first rows and drop the rest of the download.
+async function ipgLocations(acc, want = 25) {
+  const found = await esearch('ipg', `${acc}[All Fields]`, { retmax: 1 });
+  if (!found.ids.length) return [];
+  const body = new URLSearchParams({ db: 'ipg', id: found.ids[0], rettype: 'ipg', retmode: 'text', tool: TOOL_NAME });
+  const email = Settings.get('email');
+  if (email) body.set('email', email);
+  const apiKey = Settings.get('apiKey');
+  if (apiKey) body.set('api_key', apiKey);
+  await throttle();
+  const ctl = new AbortController();
+  const res = await fetch(EUTILS_BASE + 'efetch.fcgi?' + body, { signal: ctl.signal });
+  if (!res.ok || !res.body) throw new EutilsError(`NCBI returned HTTP ${res.status} for the protein group.`);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let text = '';
+  while (text.split('\n').length <= want + 1) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += dec.decode(value, { stream: true });
+  }
+  ctl.abort();
+  return text.split('\n').slice(1, want + 1).map((line) => line.split('\t')).filter((c) => c.length >= 11 && /^\d+$/.test(c[3]))
+    .map((c) => ({ source: c[1], acc: c[2], start: Number(c[3]), stop: Number(c[4]), strand: c[5], protein: c[6], organism: c[8], assembly: c[10] }));
+}
+
 const CODONS = (() => {
   const aa = 'FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG';
   const table = {};
