@@ -2150,8 +2150,11 @@ function viewSwitcher(box, views) {
       cache[i] ||= views[i].load();
       const r = await cache[i];
       if (mine !== latest || !box.isConnected) return;
-      if (r.notice) { out.innerHTML = `<div class="notice">${esc(r.notice)}</div>`; return; }
-      out.innerHTML = (r.stats ? `<p class="muted stats">${esc(r.stats)}</p>` : '') + textPanelHtml(r.text, r.filename);
+      const picker = r.group ? groupPickerHtml(r.group) : '';
+      const redraw = () => { cache.length = 0; show(i); };
+      if (r.notice) { out.innerHTML = picker + `<div class="notice">${esc(r.notice)}</div>`; if (r.group) bindGroupPicker(out, r.group, redraw); return; }
+      out.innerHTML = picker + (r.stats ? `<p class="muted stats">${esc(r.stats)}</p>` : '') + textPanelHtml(r.text, r.filename);
+      if (r.group) bindGroupPicker(out, r.group, redraw);
       bindTextPanel(out, r.full || r.text);
     } catch (e) {
       cache[i] = null;
@@ -2173,16 +2176,18 @@ function proteinNucleotideViews(id, safeId) {
       text: toFasta([{ header: `${m.cb.acc} coding sequence for ${id}`, seq }]),
       filename: `${safeId}_cds.fasta`,
       stats: `${fmtN(seq.length)} nt · ${m.protein.length} aa + ${m.hasStop ? 'stop codon' : 'no stop codon in the record'}`,
+      group: m.viaGroup,
     };
   };
   const mrna = async () => {
     const m = await loadProteinMap(id);
     if (m.error) return { notice: m.error };
-    if (!m.whole) return { notice: `${m.cb.acc} is a large record (a genome or chromosome), so there is no separate mRNA to show. Use Coding sequence, or the Map tab to take a stretch of flanking sequence too.` };
+    if (!m.whole) return { group: m.viaGroup, notice: `${m.cb.acc} is a large record (a genome or chromosome), so there is no separate mRNA to show. Use Coding sequence, or the Map tab to take a stretch of flanking sequence too.` };
     return {
       text: toFasta([{ header: `${m.cb.acc} (CDS ${m.cb.parts[0].from}..${m.cb.parts[0].to})`, seq: m.dna }]),
       filename: `${m.cb.acc}.fasta`,
       stats: `${fmtN(m.dna.length)} nt · coding sequence at ${fmtN(m.cb.parts[0].from)}..${fmtN(m.cb.parts[0].to)}`,
+      group: m.viaGroup,
     };
   };
   return [{ label: 'Coding sequence (CDS)', load: cds }, { label: 'mRNA with UTRs', load: mrna }];
@@ -2200,6 +2205,55 @@ const DOMAIN_COLORS = [200, 30, 140, 280, 340, 60, 170, 250];
 // to cut from; a large one (a genome) comes as the coding pieces only.
 // Which genome the user picked for a WP_ protein, by protein accession.
 const groupChoice = new Map();
+const ipgSpecies = (r) => r.organism.split(/\s+/).slice(0, 2).join(' ');
+
+// The organism chooser shown wherever a WP_ protein's nucleotide sequence appears.
+// `g` is the viaGroup object from loadProteinMap.
+const genomeOptions = (rows, key) => rows.slice(0, 300).map((r) =>
+  `<option value="${esc(r.acc)}:${r.start}"${`${r.acc}:${r.start}` === key ? ' selected' : ''}>${esc(r.organism)} · ${esc(r.assembly)}</option>`).join('');
+
+function groupPickerHtml(g) {
+  return `<div class="notice group-picker">
+    <p>${esc(g.id)} is a RefSeq non-redundant protein shared by many organisms. The protein is identical in all of them, but the DNA is not (silent changes),
+    so choose the organism whose sequence you want.</p>
+    <div class="btn-row">
+      <label class="inline">Organism <select class="gp-species">${g.speciesList.map(([sp, n]) =>
+        `<option value="${esc(sp)}"${sp === g.species ? ' selected' : ''}>${esc(sp)} (${fmtN(n)})</option>`).join('')}</select></label>
+      <label class="inline">Search <input type="search" class="gp-q" placeholder="organism, strain or assembly" autocomplete="off" spellcheck="false"></label>
+      <label class="inline">Genome <select class="gp-pick">${genomeOptions(g.genomes, g.key)}</select></label>
+    </div>
+    <p class="muted small gp-hint">Showing the sequence in ${esc(g.org)} (${esc(g.assembly)}). The first ${fmtN(g.rows.length)} locations of the group are searchable here;
+    the full list is in <a href="${hashFor('/search', { db: 'ipg', term: g.id })}">Identical Protein Groups</a>.</p></div>`;
+}
+
+function bindGroupPicker(root, g, redraw) {
+  const box = $('.group-picker', root);
+  if (!box) return;
+  const pick = $('.gp-pick', box);
+  const choose = (key) => {
+    const row = g.rows.find((r) => `${r.acc}:${r.start}` === key);
+    if (!row) return;
+    groupChoice.set(g.id, { species: ipgSpecies(row), key });
+    Settings.set('org', ipgSpecies(row));
+    redraw();
+  };
+  $('.gp-species', box).addEventListener('change', (e) => {
+    groupChoice.set(g.id, { species: e.target.value });
+    Settings.set('org', e.target.value);
+    redraw();
+  });
+  const q = $('.gp-q', box);
+  q.addEventListener('input', () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = words.length ? g.rows.filter((r) => words.every((w) => `${r.organism} ${r.assembly} ${r.acc}`.toLowerCase().includes(w))) : g.genomes;
+    pick.innerHTML = genomeOptions(hits, words.length ? '' : g.key);
+    $('.gp-hint', box).textContent = words.length
+      ? `${fmtN(hits.length)} match${hits.length === 1 ? '' : 'es'}${hits.length > 300 ? ' (first 300 listed)' : ''}. Press Enter or pick one.`
+      : `Showing the sequence in ${g.org} (${g.assembly}).`;
+  });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (pick.value) choose(pick.value); } });
+  pick.addEventListener('change', () => choose(pick.value));
+}
 
 async function loadProteinMap(id, doc) {
   const gp = await cachedFetch(`protein|${id}|gb|all`, () => efetch('protein', id, 'gp'));
@@ -2217,11 +2271,11 @@ async function loadProteinMap(id, doc) {
     if (row) {
       const loc = `${row.acc}:${row.start}..${row.stop}`;
       codedBy = row.strand === '-' ? `complement(${loc})` : loc;
-      const species = (r) => r.organism.split(/\s+/).slice(0, 2).join(' ');
+      const species = ipgSpecies;
       const counts = new Map();
       for (const r of rows) counts.set(species(r), (counts.get(species(r)) || 0) + 1);
       viaGroup = {
-        org: row.organism, assembly: row.assembly, rows, key: `${row.acc}:${row.start}`,
+        id, org: row.organism, assembly: row.assembly, rows, key: `${row.acc}:${row.start}`,
         species: species(row), speciesList: [...counts], genomes: rows.filter((r) => species(r) === species(row)),
       };
     }
@@ -2364,17 +2418,7 @@ async function renderMap(body, id, safeId, isStale) {
       ${m.whole ? `The whole ${fmtN(dna.length)} nt record is loaded. Beyond its ends the sequence is genomic and not part of this mRNA.`
         : m.rec ? `The source record is large, so only the gene and ${fmtN(MAP_FLANK)} nt either side are loaded to start; moving the map past either end loads more, always keeping ${fmtN(MAP_FLANK)} nt ahead${cb.strand === '-' ? ' (shown as the reverse complement so the gene runs left to right)' : ''}.`
         : 'Only the coding sequence is shown; the source record is too large to show whole.'}</p>
-    ${m.viaGroup ? `<div class="notice">
-      <p>${esc(id)} is a RefSeq non-redundant protein shared by many organisms. The protein is identical in all of them, but the DNA is not (silent changes),
-      so choose the organism whose coding sequence you want.</p>
-      <div class="btn-row">
-        <label class="inline">Organism <select id="group-species">${m.viaGroup.speciesList.map(([sp, n]) =>
-          `<option value="${esc(sp)}"${sp === m.viaGroup.species ? ' selected' : ''}>${esc(sp)} (${fmtN(n)})</option>`).join('')}</select></label>
-        <label class="inline">Genome <select id="group-pick">${m.viaGroup.genomes.map((r) =>
-          `<option value="${esc(r.acc)}:${r.start}"${`${r.acc}:${r.start}` === m.viaGroup.key ? ' selected' : ''}>${esc(r.organism)} · ${esc(r.assembly)}</option>`).join('')}</select></label>
-      </div>
-      <p class="muted small">Showing the CDS in ${esc(m.viaGroup.org)} (${esc(m.viaGroup.assembly)}). The first ${fmtN(m.viaGroup.rows.length)} locations of the group are listed;
-      the full list is in <a href="${hashFor('/search', { db: 'ipg', term: id })}">Identical Protein Groups</a>.</p></div>` : ''}
+    ${m.viaGroup ? groupPickerHtml(m.viaGroup) : ''}
     ${m.checked && m.mismatches > Math.max(2, L * 0.02)
       ? `<div class="notice">Translating this sequence gives ${m.mismatches} residues that differ from the protein. The genetic code or the coding location may not match, so check before ordering anything.</div>` : ''}
     <div class="map-toolbar" id="map-toolbar">
@@ -2408,15 +2452,7 @@ async function renderMap(body, id, safeId, isStale) {
     <h3>Domains</h3>
     <div id="map-domains"></div>`;
 
-  $('#group-species', body)?.addEventListener('change', (e) => {
-    groupChoice.set(id, { species: e.target.value });
-    Settings.set('org', e.target.value);
-    renderMap(body, id, safeId, isStale);
-  });
-  $('#group-pick', body)?.addEventListener('change', (e) => {
-    groupChoice.set(id, { species: m.viaGroup.species, key: e.target.value });
-    renderMap(body, id, safeId, isStale);
-  });
+  if (m.viaGroup) bindGroupPicker(body, m.viaGroup, () => renderMap(body, id, safeId, isStale));
 
   // The selection and its downloads live in the sidebar, so they stay in view while the
   // map is zoomed and the domain table scrolled.
@@ -3119,7 +3155,7 @@ async function showFeatureSequence(db, id, f, features = []) {
       const m = await loadProteinMap(id);
       if (m.error) return { notice: m.error };
       const seq = f.parts.map((p) => m.dna.slice(m.cdsStart + (p.from - 1) * 3, m.cdsStart + p.to * 3)).join('');
-      return { text: toFasta([{ header: `${m.cb.acc} coding sequence for ${id}:${f.location} ${title}`, seq }]), filename: `${safe}_nt.fasta`, stats: `${fmtN(seq.length)} nt · ${f.location}` };
+      return { text: toFasta([{ header: `${m.cb.acc} coding sequence for ${id}:${f.location} ${title}`, seq }]), filename: `${safe}_nt.fasta`, stats: `${fmtN(seq.length)} nt · ${f.location}`, group: m.viaGroup };
     } });
   } else {
     views.push({ label: 'Nucleotide', load: async () => {
