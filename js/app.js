@@ -543,6 +543,7 @@ async function renderSearch(params, token) {
   // Relevance is NCBI's own default on the website; E-utilities defaults to newest first.
   const sort = params.get('sort') === 'date' ? 'date' : '';
   const f = readFilters(params);
+  if (f.org) Settings.set('org', f.org);
   const list = idListTerm(term);
   let fullTerm = '';
   let termError = null;
@@ -2205,14 +2206,24 @@ async function loadProteinMap(id, doc) {
   let codedBy = gp.match(/\/coded_by="([^"]*)"/)?.[1];
   let viaGroup = null;
   if (!codedBy && /^WP_/.test(id)) {
-    // A WP_ protein is shared by many genomes; use the genome the user picked, else the first RefSeq one.
-    const rows = await cachedFetch(`ipg|${id}`, () => ipgLocations(id, 400)).catch(() => []);
-    const want = groupChoice.get(id);
-    const row = rows.find((r) => `${r.acc}:${r.start}` === want) || rows.find((r) => r.source === 'RefSeq') || rows[0];
+    // A WP_ protein is shared by many genomes. Show it in the species the user picked, or
+    // last worked with (their Organism filter), and failing that the first RefSeq genome.
+    const rows = await cachedFetch(`ipg|${id}`, () => ipgLocations(id, 4000)).catch(() => []);
+    const choice = groupChoice.get(id) || {};
+    const pref = (choice.species || Settings.get('org') || '').toLowerCase();
+    const inSpecies = pref ? rows.filter((r) => r.organism.toLowerCase().includes(pref)) : [];
+    const pool = inSpecies.length ? inSpecies : rows;
+    const row = pool.find((r) => `${r.acc}:${r.start}` === choice.key) || pool.find((r) => r.source === 'RefSeq') || pool[0];
     if (row) {
       const loc = `${row.acc}:${row.start}..${row.stop}`;
       codedBy = row.strand === '-' ? `complement(${loc})` : loc;
-      viaGroup = { org: row.organism, assembly: row.assembly, rows, key: `${row.acc}:${row.start}` };
+      const species = (r) => r.organism.split(/\s+/).slice(0, 2).join(' ');
+      const counts = new Map();
+      for (const r of rows) counts.set(species(r), (counts.get(species(r)) || 0) + 1);
+      viaGroup = {
+        org: row.organism, assembly: row.assembly, rows, key: `${row.acc}:${row.start}`,
+        species: species(row), speciesList: [...counts], genomes: rows.filter((r) => species(r) === species(row)),
+      };
     }
   }
   if (!codedBy) return { error: 'This protein record does not say which nucleotide sequence encodes it (records from UniProt or PDB do not).' };
@@ -2353,11 +2364,17 @@ async function renderMap(body, id, safeId, isStale) {
       ${m.whole ? `The whole ${fmtN(dna.length)} nt record is loaded. Beyond its ends the sequence is genomic and not part of this mRNA.`
         : m.rec ? `The source record is large, so only the gene and ${fmtN(MAP_FLANK)} nt either side are loaded to start; moving the map past either end loads more, always keeping ${fmtN(MAP_FLANK)} nt ahead${cb.strand === '-' ? ' (shown as the reverse complement so the gene runs left to right)' : ''}.`
         : 'Only the coding sequence is shown; the source record is too large to show whole.'}</p>
-    ${m.viaGroup ? `<div class="notice">${esc(id)} is a RefSeq non-redundant protein shared by many genomes, so it has no single source record.
-      Pick the genome to show it in:
-      <select id="group-pick" aria-label="Genome">${m.viaGroup.rows.map((r) => `<option value="${esc(r.acc)}:${r.start}"${`${r.acc}:${r.start}` === m.viaGroup.key ? ' selected' : ''}>${esc(r.organism)} · ${esc(r.assembly)} · ${esc(r.acc)}</option>`).join('')}</select>
-      <span class="muted small">${fmtN(m.viaGroup.rows.length)} locations listed; the rest are in
-      <a href="${hashFor('/search', { db: 'ipg', term: id })}">Identical Protein Groups</a>.</span></div>` : ''}
+    ${m.viaGroup ? `<div class="notice">
+      <p>${esc(id)} is a RefSeq non-redundant protein shared by many organisms. The protein is identical in all of them, but the DNA is not (silent changes),
+      so choose the organism whose coding sequence you want.</p>
+      <div class="btn-row">
+        <label class="inline">Organism <select id="group-species">${m.viaGroup.speciesList.map(([sp, n]) =>
+          `<option value="${esc(sp)}"${sp === m.viaGroup.species ? ' selected' : ''}>${esc(sp)} (${fmtN(n)})</option>`).join('')}</select></label>
+        <label class="inline">Genome <select id="group-pick">${m.viaGroup.genomes.map((r) =>
+          `<option value="${esc(r.acc)}:${r.start}"${`${r.acc}:${r.start}` === m.viaGroup.key ? ' selected' : ''}>${esc(r.organism)} · ${esc(r.assembly)}</option>`).join('')}</select></label>
+      </div>
+      <p class="muted small">Showing the CDS in ${esc(m.viaGroup.org)} (${esc(m.viaGroup.assembly)}). The first ${fmtN(m.viaGroup.rows.length)} locations of the group are listed;
+      the full list is in <a href="${hashFor('/search', { db: 'ipg', term: id })}">Identical Protein Groups</a>.</p></div>` : ''}
     ${m.checked && m.mismatches > Math.max(2, L * 0.02)
       ? `<div class="notice">Translating this sequence gives ${m.mismatches} residues that differ from the protein. The genetic code or the coding location may not match, so check before ordering anything.</div>` : ''}
     <div class="map-toolbar" id="map-toolbar">
@@ -2391,8 +2408,13 @@ async function renderMap(body, id, safeId, isStale) {
     <h3>Domains</h3>
     <div id="map-domains"></div>`;
 
+  $('#group-species', body)?.addEventListener('change', (e) => {
+    groupChoice.set(id, { species: e.target.value });
+    Settings.set('org', e.target.value);
+    renderMap(body, id, safeId, isStale);
+  });
   $('#group-pick', body)?.addEventListener('change', (e) => {
-    groupChoice.set(id, e.target.value);
+    groupChoice.set(id, { species: m.viaGroup.species, key: e.target.value });
     renderMap(body, id, safeId, isStale);
   });
 
