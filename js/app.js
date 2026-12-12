@@ -387,9 +387,15 @@ function route() {
   return renderHome();
 }
 
+const preferredDb = () => {
+  const saved = Settings.get('db');
+  return DATABASES.some((d) => d.id === saved) ? saved : 'nuccore';
+};
+
 function syncHeader(parts, params) {
   const db = parts[0] === 'search' ? params.get('db') : parts[0] === 'record' ? parts[1] : null;
-  if (db) $('#db').value = db;
+  // Pages without a database of their own show the one the user last picked, Nucleotide at first.
+  $('#db').value = db || preferredDb();
   $('#q').value = parts[0] === 'search' ? params.get('term') || '' : '';
 }
 
@@ -413,6 +419,10 @@ function renderHome() {
         <h1>Search NCBI, straight from the API</h1>
         <p class="muted">Every search and record here comes from NCBI's E-utilities, so it keeps working when the NCBI website pages misbehave.</p>
       </div>
+      <details class="card home-advanced" id="home-advanced">
+        <summary><b>Advanced search</b> <span class="muted">filter by organism, gene, length and more, with or without a search term</span></summary>
+        <div id="home-filters"></div>
+      </details>
       <div class="home-grid">
         <div class="card">
           <h3>Try an example</h3>
@@ -435,7 +445,32 @@ function renderHome() {
       </div>
     </section>`;
   $('#clear-recent')?.addEventListener('click', () => { Recent.clear(); renderHome(); });
+
+  // The filters follow the database picked in the header.
+  const drawFilters = () => {
+    const db = $('#db').value;
+    $('#home-filters').innerHTML = db === 'genome' ? genomeFiltersHtml({}) : filtersFormHtml(db, {});
+    const form = $('#home-filters .filters');
+    form.querySelector('h3').remove();
+    form.querySelector('#clear-filters').addEventListener('click', () => form.reset());
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const p = { db, term: $('#q').value.trim() };
+      if (db === 'genome') {
+        const fd = new FormData(form);
+        Object.assign(p, { f_src: fd.get('src'), f_level: fd.getAll('level').join(','),
+          f_ref: fd.get('ref'), f_type: fd.get('type'), f_atypical: fd.get('atypical'), f_exact: fd.get('exact') });
+      } else {
+        for (const [k, v] of new FormData(form)) if (String(v).trim()) p['f_' + k] = String(v).trim();
+      }
+      if (!p.term && !Object.keys(p).some((k) => k.startsWith('f_') && p[k])) return $('#q').focus();
+      go('/search', p);
+    });
+  };
+  drawFilters();
+  homeDbChanged = drawFilters;
 }
+let homeDbChanged = null;
 
 // --- History -----------------------------------------------------------------
 
@@ -520,7 +555,7 @@ async function renderSearch(params, token) {
   main.innerHTML = `
     <div class="search-layout">
       <aside>${filtersFormHtml(db, f)}</aside>
-      <section id="results">${fullTerm || termError ? loadingHtml('Searching ' + dbLabel(db)) : '<p class="muted">Type a search term above.</p>'}</section>
+      <section id="results">${fullTerm || termError ? loadingHtml('Searching ' + dbLabel(db)) : '<p class="muted">Type a search term above, or set filters on the left.</p>'}</section>
     </div>`;
 
   const baseParams = () => {
@@ -532,11 +567,11 @@ async function renderSearch(params, token) {
   $('#filters').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const p = { db, term, size: size === 20 ? '' : size, sort };
+    const p = { db, term: $('#q').value.trim(), size: size === 20 ? '' : size, sort };
     for (const [k, v] of fd) if (String(v).trim()) p['f_' + k] = String(v).trim();
     go('/search', p);
   });
-  $('#clear-filters').addEventListener('click', () => go('/search', { db, term }));
+  $('#clear-filters').addEventListener('click', () => go('/search', { db, term: $('#q').value.trim() }));
 
   if (termError) {
     $('#results').innerHTML = errorHtml(termError) + '<p class="muted">See your numbered searches on the <a href="#/history">History</a> page.</p>';
@@ -590,6 +625,7 @@ async function renderSearch(params, token) {
           <label class="inline">Per page <select id="size">${[20, 50, 100].map((n) => `<option${n === size ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
         </div>
       </div>
+      ${term && Object.keys(f).length ? `<p class="muted small">Text <b>${esc(term)}</b> is matched in all fields <i>and</i> every filter must match: <code>${esc(fullTerm)}</code></p>` : ''}
       ${orgHint ? `<div class="notice">Your search also matched <b>${esc(orgHint.org)}</b> as plain text, so records from other organisms that only mention it are included.
         <a href="${esc(orgHint.href)}">Show only <i>${esc(orgHint.org)}</i> (${fmtN(orgHint.count)})</a></div>` : ''}
       ${missing.length ? `<div class="notice">${list ? `${fmtN(missing.length)} of ${fmtN(list.count)} IDs not found` : 'Not found or ignored'}: <b>${esc(missing.join(', '))}</b></div>` : ''}
@@ -1692,12 +1728,12 @@ async function renderGenomeSearch(params, token) {
     e.preventDefault();
     const fd = new FormData(e.target);
     go('/search', {
-      db: 'genome', term,
+      db: 'genome', term: $('#q').value.trim(),
       f_src: fd.get('src'), f_level: fd.getAll('level').join(','),
       f_ref: fd.get('ref'), f_type: fd.get('type'), f_atypical: fd.get('atypical'), f_exact: fd.get('exact'),
     });
   });
-  $('#clear-filters').addEventListener('click', () => go('/search', { db: 'genome', term }));
+  $('#clear-filters').addEventListener('click', () => go('/search', { db: 'genome', term: $('#q').value.trim() }));
   if (!term) return;
 
   const results = $('#results');
@@ -3251,17 +3287,19 @@ function toggleTheme() {
 function init() {
   applyTheme(Settings.get('theme'));
   $('#db').innerHTML = DATABASES.map((d) => `<option value="${d.id}">${d.label}</option>`).join('');
+  $('#db').addEventListener('change', () => { Settings.set('db', $('#db').value); if (!parseHash().parts.length) homeDbChanged?.(); });
   $('#search').addEventListener('submit', (e) => {
     e.preventDefault();
     const db = $('#db').value;
     const term = $('#q').value.trim();
-    if (!term) return $('#q').focus();
-    // Keep organism filter when searching again from a results page of the same db.
+    // Keep the filters when searching again from a results page of the same db.
     const { parts, params } = parseHash();
     const keep = {};
     if (parts[0] === 'search' && params.get('db') === db) {
       for (const [k, v] of params) if (k.startsWith('f_')) keep[k] = v;
     }
+    // A search may be filters alone, but not nothing at all.
+    if (!term && !Object.keys(keep).length) return $('#q').focus();
     go('/search', { db, term, ...keep });
   });
   // Browsers treat line breaks pasted into a one-line input differently, and some

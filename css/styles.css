@@ -215,6 +215,10 @@ td .badge { margin-left: 0; }
 
 .hero { padding: 28px 0 24px; max-width: 680px; }
 .hero h1 { font-size: 1.9rem; letter-spacing: -0.02em; margin-bottom: 8px; }
+.home-advanced { margin-bottom: 16px; }
+.home-advanced summary { cursor: pointer; }
+.home-advanced .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 12px; }
+.home-advanced .filters-actions { grid-column: 1 / -1; }
 .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
 
 /* --- Search results --- */
