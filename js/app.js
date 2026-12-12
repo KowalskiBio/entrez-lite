@@ -607,6 +607,8 @@ async function renderSearch(params, token) {
     if (token !== routeToken) return;
     const orgHint = await organismHint(db, term, f, r);
     if (token !== routeToken) return;
+    const elsewhere = !r.count && term && !list ? await otherDbHits(db, term) : [];
+    if (token !== routeToken) return;
 
     const label = [list ? `List of ${fmtN(list.count)} IDs` : term, ...Object.values(f)].filter(Boolean).join(' · ');
     Recent.add({ kind: 'search', db, label, count: r.count, params: { ...baseParams() } });
@@ -626,6 +628,8 @@ async function renderSearch(params, token) {
         </div>
       </div>
       ${term && Object.keys(f).length ? `<p class="muted small">Text <b>${esc(term)}</b> is matched in all fields <i>and</i> every filter must match: <code>${esc(fullTerm)}</code></p>` : ''}
+      ${elsewhere.length ? `<div class="notice">Nothing in ${esc(dbLabel(db))}, but <b>${esc(term)}</b> was found in ${elsewhere.map((h) =>
+        `<a href="${esc(h.href)}">${esc(dbLabel(h.db))} (${fmtN(h.count)})</a>`).join(' and ')}.</div>` : ''}
       ${orgHint ? `<div class="notice">Your search also matched <b>${esc(orgHint.org)}</b> as plain text, so records from other organisms that only mention it are included.
         <a href="${esc(orgHint.href)}">Show only <i>${esc(orgHint.org)}</i> (${fmtN(orgHint.count)})</a></div>` : ''}
       ${missing.length ? `<div class="notice">${list ? `${fmtN(missing.length)} of ${fmtN(list.count)} IDs not found` : 'Not found or ignored'}: <b>${esc(missing.join(', '))}</b></div>` : ''}
@@ -675,6 +679,21 @@ async function organismHint(db, term, f, r) {
     for (const [k, v] of Object.entries(strict)) p['f_' + k] = v;
     return { org, count, href: hashFor('/search', p) };
   } catch { return null; }
+}
+
+// A search with no hits may have hits in a sister database, e.g. a protein accession typed under Nucleotide.
+async function otherDbHits(db, term) {
+  const dbs = ['nuccore', 'protein', 'gene'].filter((d) => d !== db);
+  const out = await Promise.all(dbs.map(async (d) => {
+    try {
+      const { count } = await esearch(d, term, { retmax: 0 });
+      if (!count) return null;
+      const direct = count === 1 && SEQ_DBS.has(d) && ACCESSION_RE.test(term);
+      const href = direct ? `#/record/${d}/${encodeURIComponent(term)}` : hashFor('/search', { db: d, term });
+      return { db: d, count, href };
+    } catch { return null; }
+  }));
+  return out.filter(Boolean);
 }
 
 function bindPager(root, onPage, pages) {
