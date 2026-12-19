@@ -883,109 +883,175 @@ async function renderFeatureSearch(params, token) {
   }
 }
 
-// Every matching feature of every matching record, not just the page on screen. There is
-// no server-side way to list features, so each record's feature table is read in turn.
-// Proteins are fetched in bulk at the end; nucleotides by region as each record is read.
+// Every matching feature, not just the page on screen. Two routes:
+//  - Protein database (fast): one search and a few bulk fetches. One entry per distinct
+//    protein, so RefSeq WP_ entries shared by many strains appear once.
+//  - Scan (slow): read the feature table of every matching record, so the result is
+//    exactly the features listed here, one per genome. Tables are fetched ten records per
+//    request, a few requests at a time, because the wait is NCBI building them.
+const BULK_BATCH = 500;
+
+async function bulkFromProteinDb({ term, f, kind, onProgress, isCancelled }) {
+  const query = buildTerm('protein', term, f);
+  const src = await esearchHistory('protein', query);
+  const total = Math.min(src.count, MAX_DOWNLOAD);
+  const rettype = kind.v === 'dna' ? 'fasta_cds_na' : 'fasta';
+  const parts = [];
+  for (let start = 0; start < total && !isCancelled(); start += BULK_BATCH) {
+    const size = Math.min(BULK_BATCH, total - start);
+    parts.push(await eutilsRequest('efetch.fcgi', { db: 'protein', rettype, retmode: 'text', ...batchParams({ ...src, count: total }, start, size) }, { json: false }));
+    onProgress({ phase: 'bulk', done: Math.min(start + size, total), total });
+  }
+  const records = parseFasta(parts.join('\n'));
+  return { records, scanned: total, total, found: records.length, failed: 0, truncated: src.count > total, fast: true };
+}
+
+// Split a multi-record feature table into one parsed table per accession.
+function parseFeatureTables(text) {
+  const out = new Map();
+  for (const part of text.split(/^>Feature /m)) {
+    const acc = part.split('\n', 1)[0].match(/\|([^|]+)\|/)?.[1];
+    if (acc) out.set(acc, parseFeatureTable('>Feature ' + part));
+  }
+  return out;
+}
+
 async function scanFeatures({ term, f, kind, onProgress, isCancelled }) {
   const src = await esearchHistory('nuccore', buildTerm('features', term, f), { sort: 'relevance' });
   const total = Math.min(src.count, MAX_DOWNLOAD);
   onProgress({ phase: 'listing', total });
   const docs = await esummaryAll('nuccore', { ...src, count: total });
   const matches = featureMatcher(term, f);
-  const records = [];
-  const wantProteins = [];
-  let found = 0;
-  let failed = 0;
+  const hits = []; // { rec, feat, organism }
   let scanned = 0;
-  for (const d of docs) {
-    if (isCancelled()) break;
-    const acc = d.accessionversion || d.caption;
-    try {
-      const feats = parseFeatureTable(await efetch('nuccore', acc, 'ft'));
-      const recordText = `${d.title} ${d.organism}`.toLowerCase();
-      const hits = feats.filter((x) => matches(x, recordText));
-      found += hits.length;
-      const items = hits.map((x) => ({ rec: { db: 'nuccore', id: acc }, feat: slimFeature(x) }));
-      if (kind.v === 'dna') {
-        for (let i = 0; i < items.length; i += MAX_SEQ_RECORDS) {
-          records.push(...(await fetchFeatureSequences(items.slice(i, i + MAX_SEQ_RECORDS), kind, {})).records);
+  let failed = 0;
+  const chunks = [];
+  for (let i = 0; i < docs.length; i += 10) chunks.push(docs.slice(i, i + 10));
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length && !isCancelled()) {
+      const chunk = chunks[next++];
+      const accs = chunk.map((d) => d.accessionversion || d.caption);
+      try {
+        const tables = parseFeatureTables(await efetch('nuccore', accs, 'ft'));
+        for (const d of chunk) {
+          const acc = d.accessionversion || d.caption;
+          const feats = tables.get(acc);
+          if (!feats) { failed++; continue; }
+          const recordText = `${d.title} ${d.organism}`.toLowerCase();
+          for (const x of feats) if (matches(x, recordText)) hits.push({ rec: { db: 'nuccore', id: acc }, feat: slimFeature(x), organism: d.organism });
         }
-      } else {
-        const loose = [];
-        for (const it of items) {
-          const pid = cleanSeqId(it.feat.q.protein_id?.[0] || '');
-          if (it.feat.type !== 'CDS') continue;
-          if (pid) wantProteins.push({ pid, name: it.feat.q.gene?.[0] || it.feat.q.locus_tag?.[0] || 'CDS', acc, organism: d.organism, location: it.feat.location });
-          else loose.push(it);
-        }
-        for (let i = 0; i < loose.length; i += MAX_SEQ_RECORDS) {
-          records.push(...(await fetchFeatureSequences(loose.slice(i, i + MAX_SEQ_RECORDS), kind, {})).records);
-        }
-      }
-    } catch { failed++; }
-    scanned++;
-    onProgress({ phase: 'scan', scanned, total: docs.length, found });
-  }
-  if (wantProteins.length) {
-    onProgress({ phase: 'proteins', count: wantProteins.length });
-    const ids = [...new Set(wantProteins.map((w) => w.pid))];
-    const seqs = new Map();
-    for (let i = 0; i < ids.length; i += 200) {
-      for (const r of parseFasta(await efetch('protein', ids.slice(i, i + 200), 'fasta'))) seqs.set(r.header.split(/\s+/)[0], r.seq);
+      } catch { failed += chunk.length; }
+      scanned += chunk.length;
+      onProgress({ phase: 'scan', scanned, total: docs.length, found: hits.length });
     }
-    for (const w of wantProteins) {
-      const seq = seqs.get(w.pid);
-      if (seq) records.push({ header: `${w.name}|${w.pid} ${w.acc}:${w.location} ${w.organism}`, seq });
+  };
+  await Promise.all([worker(), worker(), worker()]);
+
+  // Sequences: CDS through their protein IDs in bulk, everything else (and any CDS NCBI
+  // cannot serve that way) by region.
+  onProgress({ phase: 'sequences', count: hits.length });
+  const records = [];
+  const loose = [];
+  const byPid = new Map();
+  for (const h of hits) {
+    const pid = h.feat.type === 'CDS' ? cleanSeqId(h.feat.q.protein_id?.[0] || '') : '';
+    if (pid) { if (!byPid.has(pid)) byPid.set(pid, []); byPid.get(pid).push(h); } else if (kind.v === 'dna') loose.push(h);
+  }
+  const ids = [...byPid.keys()];
+  const got = new Map();
+  for (let i = 0; i < ids.length; i += BULK_BATCH) {
+    const text = await efetch('protein', ids.slice(i, i + BULK_BATCH), kind.v === 'dna' ? 'fasta_cds_na' : 'fasta');
+    for (const r of parseFasta(text)) {
+      const key = kind.v === 'dna' ? r.header.match(/\[protein_id=([^\]]+)\]/)?.[1] : r.header.split(/\s+/)[0];
+      if (key) got.set(key, r.seq);
     }
   }
-  return { records, scanned, total: docs.length, found, failed, truncated: src.count > total };
+  for (const [pid, list] of byPid) {
+    for (const h of list) {
+      const name = h.feat.q.gene?.[0] || h.feat.q.locus_tag?.[0] || 'CDS';
+      if (got.has(pid)) records.push({ header: `${name}|${pid} ${h.rec.id}:${h.feat.location} ${h.organism}`, seq: got.get(pid) });
+      else loose.push(h);
+    }
+  }
+  // By-region fetches are one small request each, so a few run at once.
+  const batches = [];
+  for (let i = 0; i < loose.length; i += 10) batches.push(loose.slice(i, i + 10));
+  let nextBatch = 0;
+  let regionDone = 0;
+  const regionWorker = async () => {
+    while (nextBatch < batches.length && !isCancelled()) {
+      const batch = batches[nextBatch++];
+      records.push(...(await fetchFeatureSequences(batch, kind, {})).records);
+      regionDone += batch.length;
+      onProgress({ phase: 'sequences', count: loose.length, done: regionDone });
+    }
+  };
+  await Promise.all([regionWorker(), regionWorker(), regionWorker()]);
+  return { records, scanned, total: docs.length, found: hits.length, failed, truncated: src.count > total };
 }
 
-function openFeatureBulk({ term, f, count }) {
+async function openFeatureBulk({ term, f, count }) {
   const kinds = SEQ_KINDS.feature;
-  const perRecord = Settings.get('apiKey') ? 0.2 : 0.5;
-  const mins = Math.max(1, Math.round(Math.min(count, MAX_DOWNLOAD) * perRecord / 60));
+  const mins = Math.max(1, Math.round(Math.min(count, MAX_DOWNLOAD) * (Settings.get('apiKey') ? 0.12 : 0.25) / 60));
   openModal('Download all matching features', `
     <form id="bulk-form" class="settings">
-      <p class="muted">This reads the features of all <b>${fmtN(count)}</b> matching records, one after the other, so it takes about <b>${fmtN(mins)} minute${mins === 1 ? '' : 's'}</b>${Settings.get('apiKey') ? '' : ' (about half that with a free NCBI API key, see Settings)'}. Keep this tab open. You can stop at any time and still get what was found so far.</p>
-      ${seqKindRadios(kinds)}
+      <fieldset><legend>Where from</legend>
+        <label class="check"><input type="radio" name="method" value="fast" checked> From the Protein database <span class="muted">(fast, <span id="bulk-n">…</span> proteins)</span></label>
+        <p class="muted small">One entry per distinct protein: a RefSeq protein shared by many strains appears once. Does not need the records to be read.</p>
+        <label class="check"><input type="radio" name="method" value="scan"> From every matching record <span class="muted">(about ${fmtN(mins)} minute${mins === 1 ? '' : 's'} for ${fmtN(count)} records)</span></label>
+        <p class="muted small">Exactly the features listed here, one per genome. Keep this tab open; you can stop at any time and get what was found so far.</p>
+      </fieldset>
+      <fieldset><legend>Sequences</legend>${seqKindRadios([{ v: 'aa', label: 'Proteins (FASTA)' }, { v: 'dna', label: 'Coding sequences, nucleotides (FASTA)' }])}</fieldset>
       <div class="filters-actions"><button class="btn primary" type="submit">Start</button>
         <button class="btn" type="button" id="bulk-stop" hidden>Stop and download what was found</button>
         <span class="muted small" id="bulk-status"></span></div>
     </form>`);
   const dlg = $('#modal');
   let stopped = false;
-  let closed = false;
-  dlg.addEventListener('close', () => { closed = true; }, { once: true });
+  let busy = false;
+  // Closing the dialog during a run stops it but still delivers what was found.
+  dlg.addEventListener('close', () => { stopped = true; delete dlg.dataset.busy; }, { once: true });
+  esearch('protein', buildTerm('protein', term, f), { retmax: 0 }).then((r) => { const n = $('#bulk-n'); if (n) n.textContent = fmtN(r.count); }, () => {});
   $('#bulk-stop').addEventListener('click', () => { stopped = true; $('#bulk-status').textContent = 'Stopping…'; });
   $('#bulk-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const kind = kinds.find((k) => k.v === new FormData(e.target).get('kind'));
+    if (busy) return;
+    const fd = new FormData(e.target);
+    const method = fd.get('method');
+    const kind = kinds.find((k) => k.v === fd.get('kind'));
+    busy = true;
+    dlg.dataset.busy = '1';
     $('#bulk-form button[type=submit]').disabled = true;
     $('#bulk-stop').hidden = false;
-    const status = (t) => { if (!closed) $('#bulk-status').textContent = t; };
+    const status = (t) => { const el = $('#bulk-status'); if (el) el.textContent = t; };
     const started = Date.now();
     try {
-      const out = await scanFeatures({
-        term, f, kind, isCancelled: () => stopped || closed,
+      const run = method === 'fast' ? bulkFromProteinDb : scanFeatures;
+      const out = await run({
+        term, f, kind, isCancelled: () => stopped,
         onProgress: (p) => {
           if (p.phase === 'listing') status(`Listing ${fmtN(p.total)} records…`);
-          else if (p.phase === 'proteins') status(`Fetching ${fmtN(p.count)} proteins…`);
-          else {
-            const left = Math.round((Date.now() - started) / p.scanned * (p.total - p.scanned) / 60000);
+          else if (p.phase === 'sequences') status(`Fetching sequences: ${fmtN(p.done || 0)} of ${fmtN(p.count)}…`);
+          else if (p.phase === 'bulk') status(`${fmtN(p.done)} of ${fmtN(p.total)} fetched`);
+          else if (p.scanned) {
+            const left = Math.max(1, Math.round((Date.now() - started) / p.scanned * (p.total - p.scanned) / 60000));
             status(`Record ${fmtN(p.scanned)} of ${fmtN(p.total)} · ${fmtN(p.found)} features found · about ${left} min left`);
           }
         },
       });
-      if (closed) return;
       if (!out.records.length) throw new Error('No sequences were found for this search.');
       saveFile(`features_${kind.v}_${new Date().toISOString().slice(0, 10)}.fasta`, toFasta(out.records));
-      $('#modal').close();
-      toast(`Downloaded ${fmtN(out.records.length)} sequences from ${fmtN(out.scanned)} of ${fmtN(out.total)} records${out.failed ? `, ${out.failed} unreadable` : ''}${out.truncated ? `; capped at the first ${fmtN(MAX_DOWNLOAD)} records` : ''}.`);
+      if (dlg.open) dlg.close();
+      toast(`Downloaded ${fmtN(out.records.length)} sequences${out.fast ? '' : ` from ${fmtN(out.scanned)} of ${fmtN(out.total)} records`}${out.failed ? `, ${out.failed} unreadable` : ''}${out.truncated ? `; capped at the first ${fmtN(MAX_DOWNLOAD)}` : ''}.`);
     } catch (err) {
       status(err.message);
-      $('#bulk-form button[type=submit]').disabled = false;
-      $('#bulk-stop').hidden = true;
+      $('#bulk-form button[type=submit]')?.removeAttribute('disabled');
+      $('#bulk-stop')?.setAttribute('hidden', '');
+      stopped = false;
+    } finally {
+      busy = false;
+      delete dlg.dataset.busy;
     }
   });
 }
@@ -4111,6 +4177,7 @@ function openMsa(db, items) {
     const method = fd.get('method');
     const go = $('button[type=submit]', form);
     cancelled = false;
+    dlg.dataset.busy = '1';
     go.disabled = true;
     $('#msa-cancel').hidden = false;
     $('#msa-out').innerHTML = '';
@@ -4150,6 +4217,7 @@ function openMsa(db, items) {
     } catch (err) {
       if (!stale()) status(err.message === 'Cancelled' ? 'Cancelled.' : err.message);
     } finally {
+      delete dlg.dataset.busy;
       go.disabled = false;
       $('#msa-cancel').hidden = true;
     }
@@ -4187,7 +4255,14 @@ function init() {
   $('#settings-btn').addEventListener('click', openSettings);
   $('#theme-btn').addEventListener('click', toggleTheme);
   $('#modal-close').addEventListener('click', () => $('#modal').close());
-  $('#modal').addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+  // Closing needs the press and the release both on the backdrop, so selecting text and
+  // letting go outside the dialog does not close it; and not while a job is running.
+  let pressedOnBackdrop = false;
+  $('#modal').addEventListener('mousedown', (e) => { pressedOnBackdrop = e.target === e.currentTarget; });
+  $('#modal').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget && pressedOnBackdrop && !e.currentTarget.dataset.busy) e.currentTarget.close();
+  });
+  $('#modal').addEventListener('cancel', (e) => { if (e.currentTarget.dataset.busy) e.preventDefault(); });
   window.addEventListener('hashchange', route);
   route();
 }
