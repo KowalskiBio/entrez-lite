@@ -189,6 +189,19 @@ function buildTerm(db, term, f) {
   return clauses.length ? [`(${term})`, ...clauses].join(' AND ') : term;
 }
 
+// Switch between records and their features, keeping the term and the filters typed so far.
+function addViewSwitch(target, label) {
+  const form = $('#filters');
+  const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'btn', textContent: label });
+  btn.style.marginTop = '8px';
+  btn.addEventListener('click', () => {
+    const p = { db: target, term: $('#q').value.trim() };
+    for (const [k, v] of new FormData(form)) if (String(v).trim() && (target === 'features' || k !== 'ftype')) p['f_' + k] = String(v).trim();
+    go('/search', p);
+  });
+  form.append(btn);
+}
+
 const FEATURE_TYPES = ['CDS', 'gene', 'mRNA', 'tRNA', 'rRNA', 'ncRNA', 'regulatory', 'repeat_region', 'misc_feature'];
 
 function filtersFormHtml(db, f) {
@@ -624,6 +637,7 @@ async function renderSearch(params, token) {
   };
 
   trackFilters($('#filters'), db);
+  if (db === 'nuccore') addViewSwitch('features', 'Show features instead');
   $('#filters').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -759,6 +773,7 @@ async function renderFeatureSearch(params, token) {
     </div>`;
   const baseParams = () => ({ db, term, size: size === 10 ? '' : size, ...Object.fromEntries(Object.entries(f).map(([k, v]) => ['f_' + k, v])) });
   trackFilters($('#filters'), db);
+  addViewSwitch('nuccore', 'Show records instead');
   $('#filters').addEventListener('submit', (e) => {
     e.preventDefault();
     const p = { db, term: $('#q').value.trim(), size: size === 10 ? '' : size };
