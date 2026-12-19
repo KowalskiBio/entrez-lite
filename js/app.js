@@ -14,6 +14,7 @@ const BIG_RECORD = 1_000_000;
 
 const DATABASES = [
   { id: 'nuccore', label: 'Nucleotide' },
+  { id: 'features', label: 'Features' },
   { id: 'protein', label: 'Protein' },
   { id: 'gene', label: 'Gene' },
   { id: 'genome', label: 'Genome' },
@@ -101,6 +102,7 @@ const SearchHistory = {
 // Each filter maps a form field to an Entrez query clause, mirroring NCBI's sidebar.
 const FILTERS = {
   nuccore: ['org', 'gene', 'mol', 'src', 'len'],
+  features: ['org', 'gene', 'mol', 'src', 'len', 'ftype'],
   protein: ['org', 'gene', 'src', 'len'],
   gene: ['org', 'alive'],
   structure: ['org', 'expm', 'reso', 'lig'],
@@ -187,6 +189,8 @@ function buildTerm(db, term, f) {
   return clauses.length ? [`(${term})`, ...clauses].join(' AND ') : term;
 }
 
+const FEATURE_TYPES = ['CDS', 'gene', 'mRNA', 'tRNA', 'rRNA', 'ncRNA', 'regulatory', 'repeat_region', 'misc_feature'];
+
 function filtersFormHtml(db, f) {
   const keys = filterKeys(db);
   const field = (k, html) => (keys.includes(k) ? html : '');
@@ -196,6 +200,9 @@ function filtersFormHtml(db, f) {
       <h3>Filters</h3>
       ${field('org', `<label>Organism<input name="org" value="${esc(f.org)}" placeholder="e.g. Pseudomonas fluorescens"></label>`)}
       ${field('gene', `<label>Gene name<input name="gene" value="${esc(f.gene)}" placeholder="e.g. nirK"></label>`)}
+      ${field('ftype', `<label>Feature type<select name="ftype">
+        ${opt('', 'Any', f.ftype || '')}${FEATURE_TYPES.map((t) => opt(t, t, f.ftype)).join('')}
+      </select></label>`)}
       ${field('mol', `<label>Molecule type<select name="mol">
         ${opt('', 'All', f.mol || '')}${opt('genomic', 'Genomic DNA/RNA', f.mol)}${opt('mrna', 'mRNA', f.mol)}${opt('rrna', 'rRNA', f.mol)}
       </select></label>`)}
@@ -585,6 +592,7 @@ function renderHistory() {
 
 async function renderSearch(params, token) {
   const db = params.get('db') || 'nuccore';
+  if (db === 'features') return renderFeatureSearch(params, token);
   if (db === 'genome' && !GENOME_ACC_RE.test((params.get('term') || '').trim())) return renderGenomeSearch(params, token);
   const term = (params.get('term') || '').trim();
   const size = [20, 50, 100].includes(Number(params.get('size'))) ? Number(params.get('size')) : 20;
@@ -711,6 +719,140 @@ async function renderSearch(params, token) {
       const saved = await esearchHistory(db, fullTerm, { sort: esort });
       return { ...saved, count: Math.min(saved.count, MAX_DOWNLOAD) };
     });
+  } catch (e) {
+    if (token === routeToken) results.innerHTML = errorHtml(e);
+  }
+}
+
+// --- Feature search: features across many records ---------------------------
+
+// Records are found with a normal Nucleotide search (term plus filters). Then each
+// record's feature table is read and the features that match are listed together, so
+// "arsR" in Listeria monocytogenes gives every arsR feature of every matching entry.
+const FEATURE_SEARCH_ROWS = 1500;
+
+function featureMatcher(term, f) {
+  const words = term.replace(/\[[^\]]*\]/g, ' ').replace(/[()"]/g, ' ').split(/\s+/)
+    .filter((w) => w && !/^(AND|OR|NOT)$/i.test(w)).map((w) => w.toLowerCase());
+  const gene = (f.gene || '').toLowerCase();
+  return (feat, recordText) => {
+    if (f.ftype && feat.type !== f.ftype) return false;
+    const text = `${feat.type} ${JSON.stringify(feat.q)} ${feat.location}`.toLowerCase();
+    if (gene && !`${feat.q.gene || ''} ${feat.q.locus_tag || ''}`.toLowerCase().includes(gene)) return false;
+    // A word may also name the record's organism or title rather than the feature.
+    return words.every((w) => text.includes(w) || recordText.includes(w));
+  };
+}
+
+async function renderFeatureSearch(params, token) {
+  const db = 'features';
+  const term = (params.get('term') || '').trim();
+  const size = [5, 10, 20].includes(Number(params.get('size'))) ? Number(params.get('size')) : 10;
+  const page = Math.max(1, Number(params.get('page')) || 1);
+  const f = readFilters(params);
+  if (f.org) Settings.set('org', f.org);
+  if (Object.keys(f).length) setRemembered(db, f);
+  main.innerHTML = `
+    <div class="search-layout">
+      <aside>${filtersFormHtml(db, f)}</aside>
+      <section id="results">${term || Object.keys(f).length ? loadingHtml('Finding records') : '<p class="muted">Type a gene or product above, and set an organism on the left, to list the matching features of every matching Nucleotide record.</p>'}</section>
+    </div>`;
+  const baseParams = () => ({ db, term, size: size === 10 ? '' : size, ...Object.fromEntries(Object.entries(f).map(([k, v]) => ['f_' + k, v])) });
+  trackFilters($('#filters'), db);
+  $('#filters').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const p = { db, term: $('#q').value.trim(), size: size === 10 ? '' : size };
+    for (const [k, v] of new FormData(e.target)) if (String(v).trim()) p['f_' + k] = String(v).trim();
+    go('/search', p);
+  });
+  $('#clear-filters').addEventListener('click', () => { clearRemembered(db); go('/search', { db, term: $('#q').value.trim() }); });
+  if (!term && !Object.keys(f).length) return;
+
+  const results = $('#results');
+  try {
+    const query = buildTerm(db, term, f);
+    const r = await esearch('nuccore', query, { retstart: (page - 1) * size, retmax: size, sort: 'relevance' });
+    if (token !== routeToken) return;
+    const docs = await esummary('nuccore', r.ids);
+    if (token !== routeToken) return;
+    Recent.add({ kind: 'search', db, label: [term, ...Object.values(f)].filter(Boolean).join(' · '), count: r.count, params: { ...baseParams() } });
+    if (!docs.length) {
+      results.innerHTML = '<h2>No matching records</h2><p class="muted">Features are read from the Nucleotide records a search finds. Try fewer words or a broader organism.</p>';
+      return;
+    }
+    const pages = Math.min(Math.ceil(r.count / size), Math.floor(9999 / size) + 1);
+    const from = (page - 1) * size + 1;
+    const to = Math.min(page * size, r.count);
+    results.innerHTML = `
+      <div class="results-head">
+        <div><h2><span id="fs-total">0</span> feature<span id="fs-s">s</span></h2>
+          <span class="muted">from records ${fmtN(from)}–${fmtN(to)} of ${fmtN(r.count)} matching in Nucleotide · <span id="fs-status"></span></span></div>
+        <div class="btn-row"><label class="inline">Records per page <select id="size">${[5, 10, 20].map((n) => `<option${n === size ? ' selected' : ''}>${n}</option>`).join('')}</select></label></div>
+      </div>
+      <div class="toolbar">
+        <label class="check"><input type="checkbox" id="sel-all"> Select shown</label>
+        <span class="muted" id="sel-count"></span>
+        <div class="spacer"></div>
+        ${selActionsHtml('feature')}
+      </div>
+      <div class="table-wrap"><table class="features"><thead><tr>
+        <th></th><th>Record</th><th>Type</th><th>Location</th><th>Gene / locus</th><th>Product / note</th><th></th>
+      </tr></thead><tbody></tbody></table></div>
+      <div id="fs-notes"></div>
+      ${paginationHtml(page, pages)}`;
+    $('#size').addEventListener('change', (e) => go('/search', { ...baseParams(), size: e.target.value === '10' ? '' : e.target.value }));
+    bindPager(results, (p) => go('/search', { ...baseParams(), page: p }), pages);
+    bindSelection(results);
+    bindSelectionActions(results);
+
+    const tbody = $('tbody', results);
+    const shown = [];
+    const failed = [];
+    const matches = featureMatcher(term, f);
+    let total = 0;
+    results.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-fs]');
+      if (b) { const x = shown[Number(b.dataset.fs)]; showFeatureSequence('nuccore', x.acc, x.feat, x.all); }
+    });
+    for (let i = 0; i < docs.length; i++) {
+      const d = docs[i];
+      const acc = d.accessionversion || d.caption;
+      $('#fs-status').textContent = `reading record ${i + 1} of ${docs.length}…`;
+      let feats;
+      try {
+        feats = parseFeatureTable(await cachedFetch(`nuccore|${acc}|ft|feat`, () => efetch('nuccore', acc, 'ft')));
+      } catch { failed.push(acc); continue; }
+      if (token !== routeToken) return;
+      const recordText = `${d.title} ${d.organism}`.toLowerCase();
+      const hits = feats.filter((x) => matches(x, recordText));
+      total += hits.length;
+      let html = '';
+      for (const x of hits) {
+        if (shown.length >= FEATURE_SEARCH_ROWS) break;
+        const qv = (k) => x.q[k]?.[0] || '';
+        const protein = qv('protein_id');
+        const name = [qv('gene'), qv('locus_tag')].filter(Boolean);
+        html += `<tr>
+          <td>${featureCheckboxHtml('nuccore', acc, x)}</td>
+          <td><a href="#/record/nuccore/${encodeURIComponent(acc)}?tab=features">${esc(acc)}</a><br><span class="muted small"><i>${esc(d.organism)}</i></span></td>
+          <td><span class="badge">${esc(x.type)}</span></td>
+          <td class="mono" title="${esc(x.location)}">${x.parts.length > 1 ? `${x.lo}..${x.hi}<br><span class="muted">${x.parts.length} parts</span>` : esc(x.location)}</td>
+          <td>${name.map((n, k) => (k === 0 ? `<b>${esc(n)}</b>` : `<span class="muted">${esc(n)}</span>`)).join('<br>')}</td>
+          <td>${esc(qv('product') || qv('note'))}${protein ? `<br><a href="#/record/protein/${encodeURIComponent(cleanSeqId(protein))}">${esc(cleanSeqId(protein))}</a>` : ''}</td>
+          <td class="actions"><button class="btn small" data-fs="${shown.length}">Sequence</button></td>
+        </tr>`;
+        shown.push({ acc, feat: x, all: feats });
+      }
+      tbody.insertAdjacentHTML('beforeend', html);
+      $('#fs-total').textContent = fmtN(total);
+      $('#fs-s').textContent = total === 1 ? '' : 's';
+    }
+    $('#fs-status').textContent = 'done';
+    if (!shown.length) tbody.innerHTML = '<tr><td colspan="7" class="muted">No feature in these records matches. Check the feature type and gene filters, or look at the next page of records.</td></tr>';
+    const notes = [];
+    if (total > shown.length) notes.push(`Showing the first ${fmtN(shown.length)} of ${fmtN(total)} features.`);
+    if (failed.length) notes.push(`Could not read the features of ${esc(failed.join(', '))}.`);
+    $('#fs-notes').innerHTML = notes.map((n) => `<p class="muted small">${n}</p>`).join('');
   } catch (e) {
     if (token === routeToken) results.innerHTML = errorHtml(e);
   }
@@ -3166,10 +3308,8 @@ function renderFeatures(body, db, id, features, isStale = () => false, uid = '')
       const protein = qv(f, 'protein_id');
       const geneId = (f.q.db_xref || []).find((x) => x.startsWith('GeneID:'))?.slice(7);
       const name = [qv(f, 'gene'), qv(f, 'locus_tag')].filter(Boolean);
-      const label = [qv(f, 'gene') || qv(f, 'locus_tag') || f.type, qv(f, 'product')].filter(Boolean).join(' ');
-      const pick = JSON.stringify({ feat: slimFeature(f), rec: { db, id } });
       return `<tr>
-        <td><input type="checkbox" class="sel" value="${esc(`${db}|${id}|${f.type}|${f.location}`)}" data-db="feature" data-id="${esc(id)}" data-title="${esc(label)}" data-meta="${esc(`${id} · ${f.type} · ${f.location}`)}" data-feat="${esc(pick)}" aria-label="Select"></td>
+        <td>${featureCheckboxHtml(db, id, f)}</td>
         <td><span class="badge">${esc(f.type)}</span></td>
         <td class="mono" title="${esc(f.location)}">${f.parts.length > 1
           ? `${f.strand === '-' ? 'complement(' : ''}${f.lo}..${f.hi}${f.strand === '-' ? ')' : ''}<br><span class="muted">${f.parts.length} parts</span>`
@@ -3592,6 +3732,13 @@ const slimFeature = (f) => ({
   type: f.type, location: f.location, strand: f.strand, lo: f.lo, hi: f.hi, parts: f.parts,
   q: Object.fromEntries(['gene', 'locus_tag', 'product', 'protein_id', 'transl_table', 'codon_start'].filter((k) => f.q[k]).map((k) => [k, [f.q[k][0]]])),
 });
+
+function featureCheckboxHtml(db, id, f) {
+  const qv = (k) => f.q[k]?.[0] || '';
+  const label = [qv('gene') || qv('locus_tag') || f.type, qv('product')].filter(Boolean).join(' ');
+  const pick = JSON.stringify({ feat: slimFeature(f), rec: { db, id } });
+  return `<input type="checkbox" class="sel" value="${esc(`${db}|${id}|${f.type}|${f.location}`)}" data-db="feature" data-id="${esc(id)}" data-title="${esc(label)}" data-meta="${esc(`${id} · ${f.type} · ${f.location}`)}" data-feat="${esc(pick)}" aria-label="Select">`;
+}
 
 async function fetchFeatureSequences(items, kind, { onProgress }) {
   if (items.length > MAX_SEQ_RECORDS) throw new Error(`Pick at most ${MAX_SEQ_RECORDS} features at a time.`);
