@@ -112,6 +112,52 @@ const FILTERS = {
 };
 const filterKeys = (db) => FILTERS[db] || FILTERS.default;
 
+// The form fields behind each filter key, and the Genome form's own fields.
+const FILTER_FIELDS = { len: ['min', 'max'], date: ['from', 'to'] };
+const filterFields = (db) => filterKeys(db).flatMap((k) => FILTER_FIELDS[k] || [k]);
+const GENOME_FIELDS = ['src', 'level', 'ref', 'type', 'atypical', 'exact'];
+const fieldsOf = (db) => (db === 'genome' ? GENOME_FIELDS : filterFields(db));
+
+// Filter values live in the form on screen, which is redrawn or bypassed in several
+// places (switching database, the header search). So they are also kept here, updated
+// on every keystroke. Genome has its own store: its fields differ from the others'.
+const filterMemory = { std: {}, genome: {} };
+const memoryOf = (db) => (db === 'genome' ? filterMemory.genome : filterMemory.std);
+
+// The remembered values that this database supports.
+function rememberedFilters(db) {
+  const mem = memoryOf(db);
+  return Object.fromEntries(fieldsOf(db).filter((k) => mem[k]).map((k) => [k, mem[k]]));
+}
+
+// Replace what is remembered for this database's fields, leaving other fields alone.
+function setRemembered(db, f) {
+  const mem = memoryOf(db);
+  for (const k of fieldsOf(db)) { if (f[k]) mem[k] = f[k]; else delete mem[k]; }
+}
+
+// Only the Clear button empties the store.
+function clearRemembered(db) {
+  if (db === 'genome') filterMemory.genome = {}; else filterMemory.std = {};
+}
+
+// The filters of a search as f_ URL parameters, keeping only those the database supports.
+const filterParams = (db, f) => Object.fromEntries(fieldsOf(db).filter((k) => f[k]).map((k) => ['f_' + k, f[k]]));
+
+// Keep the store in step with a filters form as the user types, applied or not.
+function trackFilters(form, db) {
+  const sync = () => {
+    const fd = new FormData(form);
+    const mem = memoryOf(db);
+    const v = db === 'genome'
+      ? { src: fd.get('src'), level: fd.getAll('level').join(','), ref: fd.get('ref'), type: fd.get('type'), atypical: fd.get('atypical'), exact: fd.get('exact') }
+      : Object.fromEntries(filterFields(db).map((k) => [k, String(fd.get(k) ?? '').trim()]));
+    for (const [k, x] of Object.entries(v)) { if (x) mem[k] = x; else delete mem[k]; }
+  };
+  form.addEventListener('input', sync);
+  form.addEventListener('change', sync);
+}
+
 function readFilters(params) {
   const f = {};
   for (const [k, v] of params) if (k.startsWith('f_') && v) f[k.slice(2)] = v;
@@ -324,7 +370,7 @@ function resultItemHtml(db, d, { selectable = true } = {}) {
   const badges = (s.badges || []).filter(Boolean).map((b) => `<span class="badge">${esc(b)}</span>`).join('');
   return `
     <li class="result">
-      ${selectable ? `<input type="checkbox" class="sel" value="${esc(d.uid)}" aria-label="Select">` : ''}
+      ${selectable ? `<input type="checkbox" class="sel" value="${esc(d.uid)}" data-db="${esc(db)}" data-id="${esc(s.id)}" data-title="${esc(s.title)}" data-meta="${esc(s.meta.filter(Boolean).join(' · '))}" aria-label="Select">` : ''}
       <div>
         <a class="result-title" href="#/record/${db}/${encodeURIComponent(s.id)}">${esc(s.title)}</a>${badges}
         <div class="meta">${meta}</div>
@@ -384,6 +430,7 @@ function route() {
   if (parts[0] === 'genome' && parts[1]) return renderGenome(parts[1], token);
   if (parts[0] === 'compare') return renderCompare(params, token);
   if (parts[0] === 'history') return renderHistory();
+  if (parts[0] === 'saved') return renderSaved();
   return renderHome();
 }
 
@@ -449,10 +496,12 @@ function renderHome() {
   // The filters follow the database picked in the header.
   const drawFilters = () => {
     const db = $('#db').value;
-    $('#home-filters').innerHTML = db === 'genome' ? genomeFiltersHtml({}) : filtersFormHtml(db, {});
+    const mem = rememberedFilters(db);
+    $('#home-filters').innerHTML = db === 'genome' ? genomeFiltersHtml(mem) : filtersFormHtml(db, mem);
     const form = $('#home-filters .filters');
     form.querySelector('h3').remove();
-    form.querySelector('#clear-filters').addEventListener('click', () => form.reset());
+    trackFilters(form, db);
+    form.querySelector('#clear-filters').addEventListener('click', () => { clearRemembered(db); drawFilters(); });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const p = { db, term: $('#q').value.trim() };
@@ -544,6 +593,7 @@ async function renderSearch(params, token) {
   const sort = params.get('sort') === 'date' ? 'date' : '';
   const f = readFilters(params);
   if (f.org) Settings.set('org', f.org);
+  if (Object.keys(f).length) setRemembered(db, f);
   const list = idListTerm(term);
   let fullTerm = '';
   let termError = null;
@@ -565,6 +615,7 @@ async function renderSearch(params, token) {
     return p;
   };
 
+  trackFilters($('#filters'), db);
   $('#filters').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -572,7 +623,7 @@ async function renderSearch(params, token) {
     for (const [k, v] of fd) if (String(v).trim()) p['f_' + k] = String(v).trim();
     go('/search', p);
   });
-  $('#clear-filters').addEventListener('click', () => go('/search', { db, term: $('#q').value.trim() }));
+  $('#clear-filters').addEventListener('click', () => { clearRemembered(db); go('/search', { db, term: $('#q').value.trim() }); });
 
   if (termError) {
     $('#results').innerHTML = errorHtml(termError) + '<p class="muted">See your numbered searches on the <a href="#/history">History</a> page.</p>';
@@ -608,7 +659,7 @@ async function renderSearch(params, token) {
     if (token !== routeToken) return;
     const orgHint = await organismHint(db, term, f, r);
     if (token !== routeToken) return;
-    const elsewhere = !r.count && term && !list ? await otherDbHits(db, term) : [];
+    const elsewhere = !r.count && term && !list ? await otherDbHits(db, term, f) : [];
     if (token !== routeToken) return;
 
     const label = [list ? `List of ${fmtN(list.count)} IDs` : term, ...Object.values(f)].filter(Boolean).join(' · ');
@@ -645,6 +696,7 @@ async function renderSearch(params, token) {
           <label class="check"><input type="checkbox" id="sel-all"> Select page</label>
           <span class="muted" id="sel-count"></span>
           <div class="spacer"></div>
+          ${selActionsHtml(db)}
           ${downloadControlsHtml(db, r.count)}
         </div>
         <ol class="results">${docs.map((d) => resultItemHtml(db, d)).join('')}</ol>
@@ -654,6 +706,7 @@ async function renderSearch(params, token) {
     $('#sort')?.addEventListener('change', (e) => go('/search', { ...baseParams(), sort: e.target.value }));
     bindPager(results, (p) => go('/search', { ...baseParams(), page: p }), pages);
     bindSelection(results);
+    bindSelectionActions(results);
     bindDownload(results, db, docs, async () => {
       const saved = await esearchHistory(db, fullTerm, { sort: esort });
       return { ...saved, count: Math.min(saved.count, MAX_DOWNLOAD) };
@@ -683,14 +736,16 @@ async function organismHint(db, term, f, r) {
 }
 
 // A search with no hits may have hits in a sister database, e.g. a protein accession typed under Nucleotide.
-async function otherDbHits(db, term) {
+// The filters go along, and the count includes them, so it matches the page the link opens.
+async function otherDbHits(db, term, f = {}) {
   const dbs = ['nuccore', 'protein', 'gene'].filter((d) => d !== db);
   const out = await Promise.all(dbs.map(async (d) => {
     try {
-      const { count } = await esearch(d, term, { retmax: 0 });
+      const fp = filterParams(d, f);
+      const { count } = await esearch(d, buildTerm(d, term, f), { retmax: 0 });
       if (!count) return null;
-      const direct = count === 1 && SEQ_DBS.has(d) && ACCESSION_RE.test(term);
-      const href = direct ? `#/record/${d}/${encodeURIComponent(term)}` : hashFor('/search', { db: d, term });
+      const direct = count === 1 && SEQ_DBS.has(d) && ACCESSION_RE.test(term) && !Object.keys(fp).length;
+      const href = direct ? `#/record/${d}/${encodeURIComponent(term)}` : hashFor('/search', { db: d, term, ...fp });
       return { db: d, count, href };
     } catch { return null; }
   }));
@@ -708,6 +763,8 @@ function bindSelection(root) {
   const update = () => {
     const n = $$('.sel:checked', root).length;
     $('#sel-count', root).textContent = n ? `${n} selected` : '';
+    const bar = $('.sel-actions', root);
+    if (bar) bar.hidden = !n;
   };
   $('#sel-all', root)?.addEventListener('change', (e) => {
     $$('.sel', root).forEach((c) => { c.checked = e.target.checked; });
@@ -855,12 +912,14 @@ async function renderLinks(dbfrom, id, linkname, params, token) {
           <label class="check"><input type="checkbox" id="sel-all"> Select page</label>
           <span class="muted" id="sel-count"></span>
           <div class="spacer"></div>
+          ${selActionsHtml(dbto)}
           ${downloadControlsHtml(dbto, ids.length)}
         </div>
         <ol class="results">${docs.map((d) => resultItemHtml(dbto, d)).join('')}</ol>
         ${paginationHtml(page, pages)}` : '<p class="muted">No linked records.</p>'}`;
     bindPager(results, (p) => go(`/links/${dbfrom}/${encodeURIComponent(id)}/${linkname}`, { page: p }), pages);
     bindSelection(results);
+    bindSelectionActions(results);
     bindDownload(results, dbto, docs, async () => ({ ids: ids.slice(0, MAX_DOWNLOAD) }));
   } catch (e) {
     if (token === routeToken) results.innerHTML = errorHtml(e);
@@ -1738,12 +1797,14 @@ function genomeRowHtml(r) {
 async function renderGenomeSearch(params, token) {
   const term = (params.get('term') || '').trim();
   const f = readFilters(params);
+  if (Object.keys(f).length) setRemembered('genome', f);
   main.innerHTML = `
     <div class="search-layout">
       <aside>${genomeFiltersHtml(f)}</aside>
       <section id="results">${term ? loadingHtml('Searching genomes') : '<p class="muted">Type an organism name or tax ID above, e.g. <i>Pseudomonas fluorescens</i>.</p>'}</section>
     </div>`;
 
+  trackFilters($('#filters'), 'genome');
   $('#filters').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1753,7 +1814,7 @@ async function renderGenomeSearch(params, token) {
       f_ref: fd.get('ref'), f_type: fd.get('type'), f_atypical: fd.get('atypical'), f_exact: fd.get('exact'),
     });
   });
-  $('#clear-filters').addEventListener('click', () => go('/search', { db: 'genome', term: $('#q').value.trim() }));
+  $('#clear-filters').addEventListener('click', () => { clearRemembered('genome'); go('/search', { db: 'genome', term: $('#q').value.trim() }); });
   if (!term) return;
 
   const results = $('#results');
@@ -3136,6 +3197,16 @@ function renderFeatures(body, db, id, features, isStale = () => false, uid = '')
   draw();
 }
 
+// Translate a CDS locally: standard code (also bacterial table 11), table 4's TGA as W,
+// and an alternative start codon read as Met when it is the first codon.
+function translateCds(dna, table = 1, codonStart = 1) {
+  const seq = dna.slice(Math.max(0, codonStart - 1));
+  let aa = translateDna(seq);
+  if (table === 4) aa = aa.replace(/\*/g, (m, i) => (seq.slice(i * 3, i * 3 + 3).toUpperCase() === 'TGA' ? 'W' : m));
+  if (/^(GTG|TTG|CTG|ATT|ATC|ATA)/i.test(seq) && [1, 4, 11].includes(table)) aa = 'M' + aa.slice(1);
+  return aa.replace(/\*$/, '');
+}
+
 async function showFeatureSequence(db, id, f, features = []) {
   const qv = (k) => f.q[k]?.[0] || '';
   const name = qv('gene') || qv('locus_tag') || f.type;
@@ -3174,10 +3245,28 @@ async function showFeatureSequence(db, id, f, features = []) {
       const cds = f.type === 'CDS' ? [f]
         : key(f) ? features.filter((c) => c.type === 'CDS' && c.q.protein_id && key(c) === key(f) && c.lo >= f.lo && c.hi <= f.hi && c.strand === f.strand) : [];
       const ids = [...new Set(cds.map((c) => cleanSeqId(c.q.protein_id?.[0] || '')).filter(Boolean))].slice(0, 20);
-      if (ids.length) {
-        views.push({ label: ids.length > 1 ? `Proteins (${ids.length})` : 'Protein', load: async () => {
-          const text = await efetch('protein', ids, 'fasta');
-          return { text, filename: `${safe}_aa.fasta`, stats: ids.map((p) => `${p}`).join(', ') };
+      if (cds.length) {
+        const label = ids.length > 1 ? `Proteins (${ids.length})` : 'Protein';
+        views.push({ label, load: async () => {
+          // NCBI's protein record is preferred. Pseudogenes and some annotations have no
+          // protein ID, or one NCBI does not know, so then the CDS is translated here.
+          if (ids.length === cds.length) {
+            try {
+              const text = await efetch('protein', ids, 'fasta');
+              return { text, filename: `${safe}_aa.fasta`, stats: ids.map((p) => `${p}`).join(', ') };
+            } catch { /* fall through to a local translation */ }
+          }
+          const records = [];
+          for (const c of cds.slice(0, 20)) {
+            let dna = '';
+            for (const p of c.parts.slice(0, 50)) {
+              dna += parseFasta(await efetch(db, id, 'fasta', { seq_start: p.from, seq_stop: p.to, strand: c.strand === '-' ? 2 : 1 }))[0]?.seq || '';
+            }
+            const aa = translateCds(dna, Number(c.q.transl_table?.[0] || 1), Number(c.q.codon_start?.[0] || 1));
+            const nm = c.q.locus_tag?.[0] || c.q.gene?.[0] || name;
+            records.push({ header: `${id}:${c.location} ${nm} ${c.q.product?.[0] || ''} (translated locally)`.trim(), seq: aa });
+          }
+          return { text: toFasta(records), filename: `${safe}_aa.fasta`, stats: `${fmtN(records.reduce((n, r) => n + r.seq.length, 0))} aa · translated locally, NCBI has no protein record for this CDS` };
         } });
       }
     }
@@ -3384,6 +3473,318 @@ function toggleTheme() {
   applyTheme(next);
 }
 
+// --- Saved records (this browser only) ---------------------------------------
+
+const Saved = {
+  load() {
+    try { return JSON.parse(localStorage.getItem('el.saved') || '[]'); } catch { return []; }
+  },
+  store(list) {
+    try { localStorage.setItem('el.saved', JSON.stringify(list)); } catch { toast('Could not save: browser storage is unavailable.'); }
+  },
+  key: (it) => `${it.db}|${it.uid}`,
+  has(it) { return this.load().some((x) => this.key(x) === this.key(it)); },
+  add(items) {
+    const list = this.load();
+    const have = new Set(list.map((x) => this.key(x)));
+    let added = 0;
+    for (const it of items) {
+      if (have.has(this.key(it))) continue;
+      list.unshift({ db: it.db, uid: it.uid, id: it.id, title: it.title, meta: it.meta, at: Date.now() });
+      have.add(this.key(it));
+      added++;
+    }
+    this.store(list);
+    return { added, existing: items.length - added };
+  },
+  remove(items) {
+    const drop = new Set(items.map((x) => this.key(x)));
+    this.store(this.load().filter((x) => !drop.has(this.key(x))));
+  },
+};
+
+function updateSavedCount() {
+  const n = Saved.load().length;
+  const badge = $('#saved-count');
+  if (badge) { badge.textContent = n > 99 ? '99+' : String(n); badge.hidden = !n; }
+}
+
+const recordHref = (db, id) => (db === 'genome' ? `#/genome/${encodeURIComponent(id)}` : `#/record/${db}/${encodeURIComponent(id)}`);
+
+function renderSaved() {
+  const items = Saved.load();
+  main.innerHTML = `
+    <section>
+      <div class="results-head"><div><h2>Saved</h2>
+        <span class="muted">${fmtN(items.length)} record${items.length === 1 ? '' : 's'}, kept in this browser only</span></div></div>
+      ${items.length ? `
+        <div class="toolbar">
+          <label class="check"><input type="checkbox" id="sel-all"> Select all</label>
+          <span class="muted" id="sel-count"></span>
+          <div class="spacer"></div>
+          ${selActionsHtml('saved', { saved: true })}
+        </div>
+        <ol class="results">${items.map((it) => `
+          <li class="result">
+            <input type="checkbox" class="sel" value="${esc(it.uid)}" data-db="${esc(it.db)}" data-id="${esc(it.id)}" data-title="${esc(it.title)}" data-meta="${esc(it.meta)}" aria-label="Select">
+            <div>
+              <a class="result-title" href="${recordHref(it.db, it.id)}">${esc(it.title)}</a><span class="badge">${esc(dbLabel(it.db))}</span>
+              <div class="meta">${String(it.meta || '').split(' · ').filter(Boolean).map((m) => `<span>${esc(m)}</span>`).join('')}</div>
+            </div>
+          </li>`).join('')}</ol>`
+        : '<p class="muted">Nothing saved yet. Select rows in any search and press <b>Save</b>.</p>'}
+    </section>`;
+  bindSelection(main);
+  bindSelectionActions(main);
+}
+
+// --- Actions on selected rows -------------------------------------------------
+
+// Databases whose records can give sequences, and what they can give.
+const SEQ_KINDS = {
+  nuccore: [
+    { v: 'fasta', label: 'Full sequences (FASTA)', type: 'dna', rettype: 'fasta', ext: 'fasta' },
+    { v: 'cds_na', label: 'Coding sequences of each record (FASTA, nucleotides)', type: 'dna', rettype: 'fasta_cds_na', ext: 'cds.fasta' },
+    { v: 'cds_aa', label: 'Encoded proteins of each record (FASTA, amino acids)', type: 'protein', rettype: 'fasta_cds_aa', ext: 'aa.fasta' },
+    { v: 'gb', label: 'GenBank flat files', rettype: 'gb', ext: 'gb', batch: 100 },
+  ],
+  protein: [
+    { v: 'fasta', label: 'Protein sequences (FASTA)', type: 'protein', rettype: 'fasta', ext: 'fasta' },
+    { v: 'gp', label: 'GenPept flat files', rettype: 'gp', ext: 'gp', batch: 100 },
+  ],
+  gene: [
+    { v: 'gene_dna', label: 'Gene region (genomic DNA, FASTA)', type: 'dna', ext: 'gene.fasta' },
+    { v: 'mrna', label: 'RefSeq mRNA (FASTA)', type: 'dna', ext: 'mrna.fasta', link: 'gene_nuccore_refseqrna', target: 'nuccore' },
+    { v: 'protein', label: 'RefSeq protein (FASTA)', type: 'protein', ext: 'aa.fasta', link: 'gene_protein_refseq', target: 'protein' },
+  ],
+};
+const MAX_SEQ_RECORDS = 100;
+const MAX_GENES = 40;
+
+function selActionsHtml(db, { saved = false } = {}) {
+  const seq = saved || SEQ_KINDS[db];
+  return `<div class="sel-actions" hidden>
+    ${saved ? '<button class="btn small" data-act="remove">Remove from saved</button>' : '<button class="btn small primary" data-act="save">Save</button>'}
+    ${seq ? '<button class="btn small" data-act="seq">Download sequences</button><button class="btn small" data-act="msa">Align (MSA)</button>' : ''}
+  </div>`;
+}
+
+const selectedItems = (root) => $$('.sel:checked', root).filter((c) => c.dataset.db).map((c) => ({
+  db: c.dataset.db, uid: c.value, id: c.dataset.id, title: c.dataset.title, meta: c.dataset.meta,
+}));
+
+function bindSelectionActions(root) {
+  $('.sel-actions', root)?.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    const items = selectedItems(root);
+    if (!act || !items.length) return;
+    if (act === 'save') {
+      const { added, existing } = Saved.add(items);
+      updateSavedCount();
+      return toast(`${added ? `Saved ${added}` : 'Already saved'}${added && existing ? `, ${existing} were already saved` : ''}. See the Saved page.`);
+    }
+    if (act === 'remove') {
+      Saved.remove(items);
+      updateSavedCount();
+      return renderSaved();
+    }
+    const dbs = [...new Set(items.map((i) => i.db))];
+    if (dbs.length > 1) return toast('Select records from one database at a time to work with sequences.');
+    if (!SEQ_KINDS[dbs[0]]) return toast('Sequences are available for Nucleotide, Protein and Gene records.');
+    if (act === 'seq') openSequenceDownload(dbs[0], items);
+    else openMsa(dbs[0], items);
+  });
+}
+
+// Sequences as FASTA records, or for flat-file kinds the text itself.
+async function fetchSequences(db, items, kind, { onProgress, firstOnly = false } = {}) {
+  const uids = items.map((i) => i.uid);
+  if (db === 'gene') return fetchGeneSequences(uids, kind, { onProgress, firstOnly });
+  const text = await efetchAll(db, { ids: uids }, kind.rettype, { batch: kind.batch || 100, onProgress });
+  return kind.type ? { records: parseFasta(text), text, skipped: [] } : { text, records: [], skipped: [] };
+}
+
+async function fetchGeneSequences(uids, kind, { onProgress, firstOnly }) {
+  if (uids.length > MAX_GENES) throw new Error(`Pick at most ${MAX_GENES} genes at a time for sequences.`);
+  const docs = await esummary('gene', uids);
+  const records = [];
+  const skipped = [];
+  let done = 0;
+  for (const d of docs) {
+    const name = d.name || d.uid;
+    try {
+      if (kind.v === 'gene_dna') {
+        const g = d.genomicinfo?.[0];
+        if (!g) { skipped.push(name); continue; }
+        const lo = Math.min(g.chrstart, g.chrstop) + 1;
+        const hi = Math.max(g.chrstart, g.chrstop) + 1;
+        const fa = parseFasta(await efetch('nuccore', g.chraccver, 'fasta', { seq_start: lo, seq_stop: hi, strand: g.chrstart > g.chrstop ? 2 : 1 }))[0];
+        if (!fa) { skipped.push(name); continue; }
+        records.push({ header: `${name}|${(d.organism?.scientificname || '').replace(/\s+/g, '_')} ${g.chraccver}:${lo}-${hi}`, seq: fa.seq });
+      } else {
+        const { ids } = await elinkNeighbor('gene', d.uid, kind.link);
+        const use = firstOnly ? ids.slice(0, 1) : ids.slice(0, 20);
+        if (!use.length) { skipped.push(name); continue; }
+        for (const r of parseFasta(await efetch(kind.target, use, 'fasta'))) records.push({ header: `${name}|${r.header}`, seq: r.seq });
+      }
+    } catch { skipped.push(name); }
+    onProgress?.(++done, docs.length);
+  }
+  return { records, text: toFasta(records), skipped };
+}
+
+function seqKindRadios(kinds) {
+  return kinds.map((k, i) => `<label class="check"><input type="radio" name="kind" value="${k.v}"${i ? '' : ' checked'}> ${esc(k.label)}</label>`).join('');
+}
+
+function openSequenceDownload(db, items) {
+  const kinds = SEQ_KINDS[db];
+  openModal(`Download sequences · ${fmtN(items.length)} ${dbLabel(db)} record${items.length === 1 ? '' : 's'}`, `
+    <form id="seq-form" class="settings">
+      <p class="muted">What should the file contain?</p>
+      ${seqKindRadios(kinds)}
+      <div class="filters-actions"><button class="btn primary" type="submit">Download</button> <span class="muted small" id="seq-status"></span></div>
+    </form>`);
+  $('#seq-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kind = kinds.find((k) => k.v === new FormData(e.target).get('kind'));
+    const btn = $('#seq-form button');
+    btn.disabled = true;
+    try {
+      const { text, skipped } = await fetchSequences(db, items, kind, {
+        onProgress: (d, t) => { $('#seq-status').textContent = `${fmtN(d)} of ${fmtN(t)}`; },
+      });
+      if (!text.trim()) throw new Error('NCBI returned no sequences for this choice.');
+      saveFile(`${db}_${kind.v}_${new Date().toISOString().slice(0, 10)}.${kind.ext}`, text);
+      $('#modal').close();
+      toast(skipped.length ? `Downloaded. No sequence for: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? '…' : ''}` : 'Downloaded.');
+    } catch (err) {
+      $('#seq-status').textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// --- Multiple sequence alignment ----------------------------------------------
+
+const MSA_CLASS = (() => {
+  const m = {};
+  const set = (letters, c) => { for (const l of letters) m[l] = c; };
+  set('AVFPMILW', 'm1'); set('KR', 'm2'); set('DE', 'm3'); set('NQST', 'm4'); set('G', 'm5'); set('HY', 'm6'); set('C', 'm7');
+  return m;
+})();
+const MSA_DNA_CLASS = { A: 'm2', C: 'm1', G: 'm5', T: 'm3', U: 'm3' };
+
+function msaViewerHtml(aligned, type) {
+  const names = alignmentNames(aligned);
+  const cons = conservation(aligned);
+  const L = aligned[0].seq.length;
+  const palette = type === 'dna' ? MSA_DNA_CLASS : MSA_CLASS;
+  const run = (seq) => {
+    let out = ''; let i = 0;
+    while (i < seq.length) {
+      const c = palette[seq[i]] || '';
+      let j = i + 1;
+      while (j < seq.length && (palette[seq[j]] || '') === c) j++;
+      out += c ? `<span class="${c}">${esc(seq.slice(i, j))}</span>` : esc(seq.slice(i, j));
+      i = j;
+    }
+    return out;
+  };
+  const W = 60;
+  let html = '';
+  for (let s = 0; s < L; s += W) {
+    html += '<div class="msa-block">';
+    aligned.forEach((r, i) => { html += `<div class="msa-row"><span class="msa-name" title="${esc(r.header)}">${esc(names[i])}</span><span class="msa-seq">${run(r.seq.slice(s, s + W))}</span></div>`; });
+    html += `<div class="msa-row"><span class="msa-name"></span><span class="msa-seq msa-cons">${esc(cons.slice(s, s + W))}</span></div></div>`;
+  }
+  const identical = [...cons].filter((c) => c === '*').length;
+  const stats = `${fmtN(aligned.length)} sequences · ${fmtN(L)} columns · ${(identical / L * 100).toFixed(0)}% identical columns`;
+  return { html, stats };
+}
+
+let msaRun = 0;
+
+function openMsa(db, items) {
+  const kinds = SEQ_KINDS[db].filter((k) => k.type);
+  const email = Settings.get('email');
+  openModal(`Align · ${fmtN(items.length)} ${dbLabel(db)} record${items.length === 1 ? '' : 's'}`, `
+    <form id="msa-form" class="settings">
+      <fieldset><legend>Sequences to align</legend>${seqKindRadios(kinds)}
+        ${db === 'gene' ? '<p class="muted small">For mRNA and protein, the first RefSeq entry of each gene is used.</p>' : ''}</fieldset>
+      <fieldset><legend>Method</legend>
+        <label class="check"><input type="radio" name="method" value="browser" checked> In this browser <span class="muted">(private, up to ${MSA_LIMITS.maxSeqs} sequences)</span></label>
+        <label class="check"><input type="radio" name="method" value="clustalo"> EBI Clustal Omega <span class="muted">(more accurate)</span></label>
+        <label class="check"><input type="radio" name="method" value="mafft"> EBI MAFFT <span class="muted">(fast, good for larger sets)</span></label>
+      </fieldset>
+      <label id="msa-email" hidden>Email for EBI <span class="muted">(EBI requires it; stored in this browser)</span>
+        <input type="email" name="email" value="${esc(email)}" placeholder="you@example.org" autocomplete="email"></label>
+      <p class="muted small" id="msa-note" hidden>The sequences and your email address are sent to the EBI web service.</p>
+      <div class="filters-actions"><button class="btn primary" type="submit">Align</button> <button class="btn" type="button" id="msa-cancel" hidden>Cancel</button> <span class="muted small" id="msa-status"></span></div>
+    </form>
+    <div id="msa-out"></div>`);
+  const dlg = $('#modal');
+  dlg.classList.add('wide');
+  const mine = ++msaRun;
+  const stale = () => mine !== msaRun || !dlg.open;
+  dlg.addEventListener('close', () => { dlg.classList.remove('wide'); msaRun++; }, { once: true });
+  const form = $('#msa-form');
+  const ebi = () => new FormData(form).get('method') !== 'browser';
+  form.addEventListener('change', () => { $('#msa-email').hidden = $('#msa-note').hidden = !ebi(); });
+  const status = (t) => { $('#msa-status').textContent = t; };
+  let cancelled = false;
+  $('#msa-cancel').addEventListener('click', () => { cancelled = true; status('Cancelling…'); });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const kind = kinds.find((k) => k.v === fd.get('kind'));
+    const method = fd.get('method');
+    const go = $('button[type=submit]', form);
+    cancelled = false;
+    go.disabled = true;
+    $('#msa-cancel').hidden = false;
+    $('#msa-out').innerHTML = '';
+    const isCancelled = () => cancelled || stale();
+    try {
+      if (items.length < 2) throw new Error('Select at least two records.');
+      if (items.length > MSA_LIMITS.maxSeqs) throw new Error(`Select at most ${MSA_LIMITS.maxSeqs} records.`);
+      status('Fetching sequences…');
+      const { records, skipped } = await fetchSequences(db, items, kind, { firstOnly: true, onProgress: (d, t) => status(`Fetching sequences… ${d} of ${t}`) });
+      if (isCancelled()) throw new Error('Cancelled');
+      if (records.length < 2) throw new Error('Fewer than two sequences came back, so there is nothing to align.');
+      let aligned;
+      if (method === 'browser') {
+        status('Aligning…');
+        aligned = await alignSequences(records, kind.type, { isCancelled, onProgress: (d, t) => status(`Aligning… ${d} of ${t} steps`) });
+      } else {
+        const mail = String(fd.get('email') || '').trim();
+        Settings.set('email', mail);
+        status(`Sending to EBI ${EBI_TOOLS[method]}…`);
+        const clean = records.map((r) => ({ header: r.header.split(/\s+/)[0], seq: r.seq.replace(/[^A-Za-z]/g, '') }));
+        aligned = await ebiAlign(method, toFasta(clean), kind.type, mail, { isCancelled, onStatus: (s) => status(`EBI job ${s}…`) });
+      }
+      if (stale()) return;
+      const { html, stats } = msaViewerHtml(aligned, kind.type);
+      status('');
+      $('#msa-out').innerHTML = `
+        <div class="msa-head"><span class="muted small">${esc(stats)}${skipped.length ? ` · no sequence for ${esc(skipped.join(', '))}` : ''}</span>
+          <span class="btn-row"><button class="btn small" id="msa-fa">Aligned FASTA</button><button class="btn small" id="msa-aln">Clustal</button><button class="btn small" id="msa-copy">Copy FASTA</button></span></div>
+        <div class="msa">${html}</div>`;
+      const stamp = new Date().toISOString().slice(0, 10);
+      $('#msa-fa').addEventListener('click', () => saveFile(`alignment_${stamp}.fasta`, toFasta(aligned, 60)));
+      $('#msa-aln').addEventListener('click', () => saveFile(`alignment_${stamp}.aln`, toClustal(aligned)));
+      $('#msa-copy').addEventListener('click', () => copyText(toFasta(aligned, 60)));
+    } catch (err) {
+      if (!stale()) status(err.message === 'Cancelled' ? 'Cancelled.' : err.message);
+    } finally {
+      go.disabled = false;
+      $('#msa-cancel').hidden = true;
+    }
+  });
+}
+
 // --- Boot --------------------------------------------------------------------
 
 function init() {
@@ -3394,12 +3795,8 @@ function init() {
     e.preventDefault();
     const db = $('#db').value;
     const term = $('#q').value.trim();
-    // Keep the filters when searching again from a results page of the same db.
-    const { parts, params } = parseHash();
-    const keep = {};
-    if (parts[0] === 'search' && params.get('db') === db) {
-      for (const [k, v] of params) if (k.startsWith('f_')) keep[k] = v;
-    }
+    // Always carry the remembered filters this database supports, from any page.
+    const keep = filterParams(db, rememberedFilters(db));
     // A search may be filters alone, but not nothing at all.
     if (!term && !Object.keys(keep).length) return $('#q').focus();
     go('/search', { db, term, ...keep });
@@ -3415,6 +3812,7 @@ function init() {
     q.setRangeText(text.trim().split(/\s+/).join(' '), q.selectionStart, q.selectionEnd, 'end');
   });
   bindTaxonSuggest();
+  updateSavedCount();
   $('#settings-btn').addEventListener('click', openSettings);
   $('#theme-btn').addEventListener('click', toggleTheme);
   $('#modal-close').addEventListener('click', () => $('#modal').close());

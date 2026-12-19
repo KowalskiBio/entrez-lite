@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Entrez Lite</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e7490'/%3E%3Cpath d='M11 7c6 4 6 14 0 18M21 7c-6 4-6 14 0 18M12 12h8M12 20h8' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="css/styles.css?v=27">
+  <link rel="stylesheet" href="css/styles.css?v=28">
 
   <!-- GoatCounter analytics -->
   <script data-goatcounter="https://kowalskibio.goatcounter.com/count"
@@ -34,6 +34,10 @@
         <a class="icon-btn" href="#/history" title="Search history" aria-label="Search history">
           <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-8.5 6h2.2A7 7 0 1 0 12 5a7 7 0 0 0-5 2.1L9 9H3V3l2.6 2.6A9 9 0 0 1 12 3zm-1 4h2v5.6l3.7 2.2-1 1.7L11 13.7z" fill="currentColor"/></svg>
         </a>
+        <a class="icon-btn saved-link" href="#/saved" title="Saved records" aria-label="Saved records">
+          <svg viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.4l6.1-.8z" fill="currentColor"/></svg>
+          <span id="saved-count" class="count-badge" hidden></span>
+        </a>
         <button class="icon-btn" id="theme-btn" title="Toggle theme" aria-label="Toggle theme">
           <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg>
         </button>
@@ -59,7 +63,8 @@
   </dialog>
   <div id="toast" role="status"></div>
 
-  <script src="js/eutils.js?v=27"></script>
-  <script src="js/app.js?v=27"></script>
+  <script src="js/eutils.js?v=28"></script>
+  <script src="js/msa.js?v=28"></script>
+  <script src="js/app.js?v=28"></script>
 </body>
 </html>
