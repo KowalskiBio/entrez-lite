@@ -186,6 +186,11 @@ function buildTerm(db, term, f) {
   if (has('alive') && f.alive) clauses.push('alive[prop]');
   if (has('date') && (f.from || f.to)) clauses.push(`${f.from || 1800}:${f.to || 3000}[dp]`);
   if (has('free') && f.free) clauses.push('free full text[sb]');
+  if (db === 'features' && term && !/[\[\]()"]/.test(term)) {
+    // A bare wildcard (arsR*) also matches accession prefixes such as ARSR01000001, so records
+    // come back with no such feature. Pin wildcard words to gene and protein names instead.
+    term = term.split(/\s+/).map((w) => (/[*?]/.test(w) && !/^(AND|OR|NOT)$/.test(w) ? `(${w}[Gene Name] OR ${w}[Protein Name])` : w)).join(' ');
+  }
   if (!term) return clauses.join(' AND ');
   return clauses.length ? [`(${term})`, ...clauses].join(' AND ') : term;
 }
