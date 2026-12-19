@@ -32,7 +32,7 @@ const DATABASES = [
   { id: 'clinvar', label: 'ClinVar' },
   { id: 'mesh', label: 'MeSH' },
 ];
-const dbLabel = (id) => (id === 'genome' ? 'Genome' : DATABASES.find((d) => d.id === id)?.label || id);
+const dbLabel = (id) => (id === 'genome' ? 'Genome' : id === 'feature' ? 'Feature' : DATABASES.find((d) => d.id === id)?.label || id);
 const GENOME_ACC_RE = /^GC[AF]_\d{9}(\.\d+)?$/i;
 
 const EXAMPLES = [
@@ -765,12 +765,15 @@ function bindSelection(root) {
     $('#sel-count', root).textContent = n ? `${n} selected` : '';
     const bar = $('.sel-actions', root);
     if (bar) bar.hidden = !n;
+    const all = $('#sel-all', root);
+    if (all && !n) all.checked = false;
   };
-  $('#sel-all', root)?.addEventListener('change', (e) => {
-    $$('.sel', root).forEach((c) => { c.checked = e.target.checked; });
-    update();
+  // Delegated, so rows that are redrawn (feature filters) stay wired.
+  root.addEventListener('change', (e) => {
+    if (e.target.id === 'sel-all') $$('.sel', root).forEach((c) => { c.checked = e.target.checked; });
+    if (e.target.id === 'sel-all' || e.target.classList.contains('sel')) update();
   });
-  $$('.sel', root).forEach((c) => c.addEventListener('change', update));
+  return update;
 }
 
 // --- Downloads ("Send to: File") -------------------------------------------
@@ -3134,11 +3137,19 @@ function renderFeatures(body, db, id, features, isStale = () => false, uid = '')
       <span class="muted" id="ft-count"></span>
     </div>
     <div id="ft-domain"></div>
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="sel-all"> Select shown</label>
+      <span class="muted" id="sel-count"></span>
+      <div class="spacer"></div>
+      ${selActionsHtml('feature')}
+    </div>
     <div class="table-wrap"><table class="features"><thead><tr>
-      <th>Type</th><th>Location</th><th>Gene / locus</th><th>Product / note</th><th></th>
+      <th></th><th>Type</th><th>Location</th><th>Gene / locus</th><th>Product / note</th><th></th>
     </tr></thead><tbody></tbody></table></div>`;
 
   const tbody = $('tbody', body);
+  const updateSelection = bindSelection(body);
+  bindSelectionActions(body);
   // Set once a conserved domain has been picked. It replaces the text filter rather
   // than narrowing it: the point of the domain search is that the text matched nothing.
   let domainWant = null;
@@ -3155,7 +3166,10 @@ function renderFeatures(body, db, id, features, isStale = () => false, uid = '')
       const protein = qv(f, 'protein_id');
       const geneId = (f.q.db_xref || []).find((x) => x.startsWith('GeneID:'))?.slice(7);
       const name = [qv(f, 'gene'), qv(f, 'locus_tag')].filter(Boolean);
+      const label = [qv(f, 'gene') || qv(f, 'locus_tag') || f.type, qv(f, 'product')].filter(Boolean).join(' ');
+      const pick = JSON.stringify({ feat: slimFeature(f), rec: { db, id } });
       return `<tr>
+        <td><input type="checkbox" class="sel" value="${esc(`${db}|${id}|${f.type}|${f.location}`)}" data-db="feature" data-id="${esc(id)}" data-title="${esc(label)}" data-meta="${esc(`${id} · ${f.type} · ${f.location}`)}" data-feat="${esc(pick)}" aria-label="Select"></td>
         <td><span class="badge">${esc(f.type)}</span></td>
         <td class="mono" title="${esc(f.location)}">${f.parts.length > 1
           ? `${f.strand === '-' ? 'complement(' : ''}${f.lo}..${f.hi}${f.strand === '-' ? ')' : ''}<br><span class="muted">${f.parts.length} parts</span>`
@@ -3166,7 +3180,8 @@ function renderFeatures(body, db, id, features, isStale = () => false, uid = '')
           ${geneId ? ` <a href="#/record/gene/${geneId}">Gene ${esc(geneId)}</a>` : ''}</td>
         <td class="actions"><button class="btn small" data-feature="${idx}">Sequence</button></td>
       </tr>`;
-    }).join('') || '<tr><td colspan="5" class="muted">No features match.</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">No features match.</td></tr>';
+    updateSelection();
     $$('[data-feature]', tbody).forEach((b) => b.addEventListener('click', () => showFeatureSequence(db, id, features[Number(b.dataset.feature)], features)));
     if (domainWant) return;
     if (needle && !rows.length && canSearchDomains) domains.offer(needle);
@@ -3490,7 +3505,7 @@ const Saved = {
     let added = 0;
     for (const it of items) {
       if (have.has(this.key(it))) continue;
-      list.unshift({ db: it.db, uid: it.uid, id: it.id, title: it.title, meta: it.meta, at: Date.now() });
+      list.unshift({ db: it.db, uid: it.uid, id: it.id, title: it.title, meta: it.meta, feat: it.feat, rec: it.rec, at: Date.now() });
       have.add(this.key(it));
       added++;
     }
@@ -3509,7 +3524,7 @@ function updateSavedCount() {
   if (badge) { badge.textContent = n > 99 ? '99+' : String(n); badge.hidden = !n; }
 }
 
-const recordHref = (db, id) => (db === 'genome' ? `#/genome/${encodeURIComponent(id)}` : `#/record/${db}/${encodeURIComponent(id)}`);
+const recordHref = (db, id, rec) => (rec ? `#/record/${rec.db}/${encodeURIComponent(rec.id)}` : db === 'genome' ? `#/genome/${encodeURIComponent(id)}` : `#/record/${db}/${encodeURIComponent(id)}`);
 
 function renderSaved() {
   const items = Saved.load();
@@ -3526,9 +3541,9 @@ function renderSaved() {
         </div>
         <ol class="results">${items.map((it) => `
           <li class="result">
-            <input type="checkbox" class="sel" value="${esc(it.uid)}" data-db="${esc(it.db)}" data-id="${esc(it.id)}" data-title="${esc(it.title)}" data-meta="${esc(it.meta)}" aria-label="Select">
+            <input type="checkbox" class="sel" value="${esc(it.uid)}" data-db="${esc(it.db)}" data-id="${esc(it.id)}" data-title="${esc(it.title)}" data-meta="${esc(it.meta)}"${it.feat ? ` data-feat="${esc(JSON.stringify({ feat: it.feat, rec: it.rec }))}"` : ''} aria-label="Select">
             <div>
-              <a class="result-title" href="${recordHref(it.db, it.id)}">${esc(it.title)}</a><span class="badge">${esc(dbLabel(it.db))}</span>
+              <a class="result-title" href="${recordHref(it.db, it.id, it.rec)}">${esc(it.title)}</a><span class="badge">${esc(dbLabel(it.db))}</span>
               <div class="meta">${String(it.meta || '').split(' · ').filter(Boolean).map((m) => `<span>${esc(m)}</span>`).join('')}</div>
             </div>
           </li>`).join('')}</ol>`
@@ -3559,6 +3574,63 @@ const SEQ_KINDS = {
   ],
 };
 const MAX_SEQ_RECORDS = 100;
+
+// Features picked from a record's Features table: nucleotides by coordinates, proteins from the CDS.
+SEQ_KINDS.feature = [
+  { v: 'dna', label: 'Nucleotide sequence of each feature (FASTA)', type: 'dna', ext: 'features.fasta' },
+  { v: 'aa', label: 'Protein of each CDS feature (FASTA)', type: 'protein', ext: 'features_aa.fasta' },
+];
+const FEATURE_PROTEIN_REGION = { v: 'region', label: 'Protein sequence of each region (FASTA)', type: 'protein', ext: 'regions.fasta' };
+function seqKindsFor(db, items) {
+  if (db !== 'feature') return SEQ_KINDS[db];
+  if (items.every((i) => i.rec.db === 'protein')) return [FEATURE_PROTEIN_REGION];
+  return items.every((i) => i.rec.db === 'nuccore') ? SEQ_KINDS.feature : null;
+}
+
+// A trimmed feature, small enough to keep in a checkbox attribute and in Saved.
+const slimFeature = (f) => ({
+  type: f.type, location: f.location, strand: f.strand, lo: f.lo, hi: f.hi, parts: f.parts,
+  q: Object.fromEntries(['gene', 'locus_tag', 'product', 'protein_id', 'transl_table', 'codon_start'].filter((k) => f.q[k]).map((k) => [k, [f.q[k][0]]])),
+});
+
+async function fetchFeatureSequences(items, kind, { onProgress }) {
+  if (items.length > MAX_SEQ_RECORDS) throw new Error(`Pick at most ${MAX_SEQ_RECORDS} features at a time.`);
+  const records = [];
+  const skipped = [];
+  let done = 0;
+  for (const { rec, feat: f } of items) {
+    const name = f.q.gene?.[0] || f.q.locus_tag?.[0] || f.type;
+    const tag = `${name}|${rec.id}:${f.location}`;
+    try {
+      if (kind.v === 'region') {
+        let seq = '';
+        for (const p of f.parts.slice(0, 50)) seq += parseFasta(await efetch('protein', rec.id, 'fasta', { seq_start: p.from, seq_stop: p.to }))[0]?.seq || '';
+        if (seq) records.push({ header: tag, seq }); else skipped.push(name);
+      } else {
+        const strand = f.strand === '-' ? 2 : 1;
+        const dnaOf = async () => {
+          let dna = '';
+          for (const p of f.parts.slice(0, 50)) dna += parseFasta(await efetch('nuccore', rec.id, 'fasta', { seq_start: p.from, seq_stop: p.to, strand }))[0]?.seq || '';
+          return dna;
+        };
+        if (kind.v === 'dna') {
+          const seq = await dnaOf();
+          if (seq) records.push({ header: tag, seq }); else skipped.push(name);
+        } else if (f.type !== 'CDS') {
+          skipped.push(name);
+        } else {
+          let seq = '';
+          const pid = cleanSeqId(f.q.protein_id?.[0] || '');
+          if (pid) { try { seq = parseFasta(await efetch('protein', pid, 'fasta'))[0]?.seq || ''; } catch { /* translate locally */ } }
+          if (!seq) seq = translateCds(await dnaOf(), Number(f.q.transl_table?.[0] || 1), Number(f.q.codon_start?.[0] || 1));
+          if (seq) records.push({ header: `${name}|${pid || `${rec.id}:${f.location}`}`, seq }); else skipped.push(name);
+        }
+      }
+    } catch { skipped.push(name); }
+    onProgress?.(++done, items.length);
+  }
+  return { records, text: toFasta(records), skipped };
+}
 const MAX_GENES = 40;
 
 function selActionsHtml(db, { saved = false } = {}) {
@@ -3569,9 +3641,11 @@ function selActionsHtml(db, { saved = false } = {}) {
   </div>`;
 }
 
-const selectedItems = (root) => $$('.sel:checked', root).filter((c) => c.dataset.db).map((c) => ({
-  db: c.dataset.db, uid: c.value, id: c.dataset.id, title: c.dataset.title, meta: c.dataset.meta,
-}));
+const selectedItems = (root) => $$('.sel:checked', root).filter((c) => c.dataset.db).map((c) => {
+  const item = { db: c.dataset.db, uid: c.value, id: c.dataset.id, title: c.dataset.title, meta: c.dataset.meta };
+  if (c.dataset.feat) Object.assign(item, JSON.parse(c.dataset.feat));
+  return item;
+});
 
 function bindSelectionActions(root) {
   $('.sel-actions', root)?.addEventListener('click', (e) => {
@@ -3590,7 +3664,7 @@ function bindSelectionActions(root) {
     }
     const dbs = [...new Set(items.map((i) => i.db))];
     if (dbs.length > 1) return toast('Select records from one database at a time to work with sequences.');
-    if (!SEQ_KINDS[dbs[0]]) return toast('Sequences are available for Nucleotide, Protein and Gene records.');
+    if (!seqKindsFor(dbs[0], items)) return toast('Sequences are available for Nucleotide, Protein and Gene records.');
     if (act === 'seq') openSequenceDownload(dbs[0], items);
     else openMsa(dbs[0], items);
   });
@@ -3599,6 +3673,7 @@ function bindSelectionActions(root) {
 // Sequences as FASTA records, or for flat-file kinds the text itself.
 async function fetchSequences(db, items, kind, { onProgress, firstOnly = false } = {}) {
   const uids = items.map((i) => i.uid);
+  if (db === 'feature') return fetchFeatureSequences(items, kind, { onProgress });
   if (db === 'gene') return fetchGeneSequences(uids, kind, { onProgress, firstOnly });
   const text = await efetchAll(db, { ids: uids }, kind.rettype, { batch: kind.batch || 100, onProgress });
   return kind.type ? { records: parseFasta(text), text, skipped: [] } : { text, records: [], skipped: [] };
@@ -3638,7 +3713,7 @@ function seqKindRadios(kinds) {
 }
 
 function openSequenceDownload(db, items) {
-  const kinds = SEQ_KINDS[db];
+  const kinds = seqKindsFor(db, items);
   openModal(`Download sequences · ${fmtN(items.length)} ${dbLabel(db)} record${items.length === 1 ? '' : 's'}`, `
     <form id="seq-form" class="settings">
       <p class="muted">What should the file contain?</p>
@@ -3707,7 +3782,7 @@ function msaViewerHtml(aligned, type) {
 let msaRun = 0;
 
 function openMsa(db, items) {
-  const kinds = SEQ_KINDS[db].filter((k) => k.type);
+  const kinds = seqKindsFor(db, items).filter((k) => k.type);
   const hasType = (t) => kinds.some((k) => k.type === t);
   const email = Settings.get('email');
   openModal(`Align · ${fmtN(items.length)} ${dbLabel(db)} record${items.length === 1 ? '' : 's'}`, `
