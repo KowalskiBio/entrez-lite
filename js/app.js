@@ -170,7 +170,8 @@ function buildTerm(db, term, f) {
   const keys = filterKeys(db);
   const clauses = [];
   const has = (k) => keys.includes(k);
-  if (has('org') && f.org) clauses.push(`"${f.org}"[Organism]`);
+  // Entrez truncates only outside quotes, so a wildcard organism (Listeria*) goes unquoted.
+  if (has('org') && f.org) clauses.push(/[*?]/.test(f.org) ? `${f.org.replace(/\s+/g, ' AND ')}[Organism]` : `"${f.org}"[Organism]`);
   if (has('gene') && f.gene) clauses.push(`${f.gene}[Gene Name]`);
   if (has('mol') && f.mol) clauses.push(`biomol_${f.mol}[PROP]`);
   if (has('src') && f.src) clauses.push(`${f.src}[filter]`);
@@ -211,8 +212,8 @@ function filtersFormHtml(db, f) {
   return `
     <form class="filters" id="filters">
       <h3>Filters</h3>
-      ${field('org', `<label>Organism<input name="org" value="${esc(f.org)}" placeholder="e.g. Pseudomonas fluorescens"></label>`)}
-      ${field('gene', `<label>Gene name<input name="gene" value="${esc(f.gene)}" placeholder="e.g. nirK"></label>`)}
+      ${field('org', `<label>Organism<input name="org" value="${esc(f.org)}" placeholder="e.g. Pseudomonas fluorescens or Pseudomonas*"></label>`)}
+      ${field('gene', `<label>Gene name<input name="gene" value="${esc(f.gene)}" placeholder="e.g. nirK or ars*"></label>`)}
       ${field('ftype', `<label>Feature type<select name="ftype">
         ${opt('', 'Any', f.ftype || '')}${FEATURE_TYPES.map((t) => opt(t, t, f.ftype)).join('')}
       </select></label>`)}
@@ -745,16 +746,23 @@ async function renderSearch(params, token) {
 // "arsR" in Listeria monocytogenes gives every arsR feature of every matching entry.
 const FEATURE_SEARCH_ROWS = 1500;
 
+// A word with * (any characters) or ? (one character) becomes a pattern; others stay plain.
+function wildcardTest(word) {
+  if (!/[*?]/.test(word)) return (text) => text.includes(word);
+  const re = new RegExp(word.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^\\s"]*').replace(/\?/g, '[^\\s"]'));
+  return (text) => re.test(text);
+}
+
 function featureMatcher(term, f) {
   const words = term.replace(/\[[^\]]*\]/g, ' ').replace(/[()"]/g, ' ').split(/\s+/)
-    .filter((w) => w && !/^(AND|OR|NOT)$/i.test(w)).map((w) => w.toLowerCase());
-  const gene = (f.gene || '').toLowerCase();
+    .filter((w) => w && !/^(AND|OR|NOT)$/i.test(w)).map((w) => wildcardTest(w.toLowerCase()));
+  const geneTest = f.gene ? wildcardTest(f.gene.toLowerCase()) : null;
   return (feat, recordText) => {
     if (f.ftype && feat.type !== f.ftype) return false;
     const text = `${feat.type} ${JSON.stringify(feat.q)} ${feat.location}`.toLowerCase();
-    if (gene && !`${feat.q.gene || ''} ${feat.q.locus_tag || ''}`.toLowerCase().includes(gene)) return false;
+    if (geneTest && !geneTest(`${feat.q.gene || ''} ${feat.q.locus_tag || ''}`.toLowerCase())) return false;
     // A word may also name the record's organism or title rather than the feature.
-    return words.every((w) => text.includes(w) || recordText.includes(w));
+    return words.every((w) => w(text) || w(recordText));
   };
 }
 
