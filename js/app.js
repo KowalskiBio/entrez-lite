@@ -817,6 +817,7 @@ async function renderFeatureSearch(params, token) {
         <span class="muted" id="sel-count"></span>
         <div class="spacer"></div>
         ${selActionsHtml('feature')}
+        <button class="btn small" id="fs-all" title="Read every matching record, not just this page">Download all matches…</button>
       </div>
       <div class="table-wrap"><table class="features"><thead><tr>
         <th></th><th>Record</th><th>Type</th><th>Location</th><th>Gene / locus</th><th>Product / note</th><th></th>
@@ -827,6 +828,7 @@ async function renderFeatureSearch(params, token) {
     bindPager(results, (p) => go('/search', { ...baseParams(), page: p }), pages);
     bindSelection(results);
     bindSelectionActions(results);
+    $('#fs-all').addEventListener('click', () => openFeatureBulk({ term, f, count: r.count }));
 
     const tbody = $('tbody', results);
     const shown = [];
@@ -879,6 +881,113 @@ async function renderFeatureSearch(params, token) {
   } catch (e) {
     if (token === routeToken) results.innerHTML = errorHtml(e);
   }
+}
+
+// Every matching feature of every matching record, not just the page on screen. There is
+// no server-side way to list features, so each record's feature table is read in turn.
+// Proteins are fetched in bulk at the end; nucleotides by region as each record is read.
+async function scanFeatures({ term, f, kind, onProgress, isCancelled }) {
+  const src = await esearchHistory('nuccore', buildTerm('features', term, f), { sort: 'relevance' });
+  const total = Math.min(src.count, MAX_DOWNLOAD);
+  onProgress({ phase: 'listing', total });
+  const docs = await esummaryAll('nuccore', { ...src, count: total });
+  const matches = featureMatcher(term, f);
+  const records = [];
+  const wantProteins = [];
+  let found = 0;
+  let failed = 0;
+  let scanned = 0;
+  for (const d of docs) {
+    if (isCancelled()) break;
+    const acc = d.accessionversion || d.caption;
+    try {
+      const feats = parseFeatureTable(await efetch('nuccore', acc, 'ft'));
+      const recordText = `${d.title} ${d.organism}`.toLowerCase();
+      const hits = feats.filter((x) => matches(x, recordText));
+      found += hits.length;
+      const items = hits.map((x) => ({ rec: { db: 'nuccore', id: acc }, feat: slimFeature(x) }));
+      if (kind.v === 'dna') {
+        for (let i = 0; i < items.length; i += MAX_SEQ_RECORDS) {
+          records.push(...(await fetchFeatureSequences(items.slice(i, i + MAX_SEQ_RECORDS), kind, {})).records);
+        }
+      } else {
+        const loose = [];
+        for (const it of items) {
+          const pid = cleanSeqId(it.feat.q.protein_id?.[0] || '');
+          if (it.feat.type !== 'CDS') continue;
+          if (pid) wantProteins.push({ pid, name: it.feat.q.gene?.[0] || it.feat.q.locus_tag?.[0] || 'CDS', acc, organism: d.organism, location: it.feat.location });
+          else loose.push(it);
+        }
+        for (let i = 0; i < loose.length; i += MAX_SEQ_RECORDS) {
+          records.push(...(await fetchFeatureSequences(loose.slice(i, i + MAX_SEQ_RECORDS), kind, {})).records);
+        }
+      }
+    } catch { failed++; }
+    scanned++;
+    onProgress({ phase: 'scan', scanned, total: docs.length, found });
+  }
+  if (wantProteins.length) {
+    onProgress({ phase: 'proteins', count: wantProteins.length });
+    const ids = [...new Set(wantProteins.map((w) => w.pid))];
+    const seqs = new Map();
+    for (let i = 0; i < ids.length; i += 200) {
+      for (const r of parseFasta(await efetch('protein', ids.slice(i, i + 200), 'fasta'))) seqs.set(r.header.split(/\s+/)[0], r.seq);
+    }
+    for (const w of wantProteins) {
+      const seq = seqs.get(w.pid);
+      if (seq) records.push({ header: `${w.name}|${w.pid} ${w.acc}:${w.location} ${w.organism}`, seq });
+    }
+  }
+  return { records, scanned, total: docs.length, found, failed, truncated: src.count > total };
+}
+
+function openFeatureBulk({ term, f, count }) {
+  const kinds = SEQ_KINDS.feature;
+  const perRecord = Settings.get('apiKey') ? 0.2 : 0.5;
+  const mins = Math.max(1, Math.round(Math.min(count, MAX_DOWNLOAD) * perRecord / 60));
+  openModal('Download all matching features', `
+    <form id="bulk-form" class="settings">
+      <p class="muted">This reads the features of all <b>${fmtN(count)}</b> matching records, one after the other, so it takes about <b>${fmtN(mins)} minute${mins === 1 ? '' : 's'}</b>${Settings.get('apiKey') ? '' : ' (about half that with a free NCBI API key, see Settings)'}. Keep this tab open. You can stop at any time and still get what was found so far.</p>
+      ${seqKindRadios(kinds)}
+      <div class="filters-actions"><button class="btn primary" type="submit">Start</button>
+        <button class="btn" type="button" id="bulk-stop" hidden>Stop and download what was found</button>
+        <span class="muted small" id="bulk-status"></span></div>
+    </form>`);
+  const dlg = $('#modal');
+  let stopped = false;
+  let closed = false;
+  dlg.addEventListener('close', () => { closed = true; }, { once: true });
+  $('#bulk-stop').addEventListener('click', () => { stopped = true; $('#bulk-status').textContent = 'Stopping…'; });
+  $('#bulk-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kind = kinds.find((k) => k.v === new FormData(e.target).get('kind'));
+    $('#bulk-form button[type=submit]').disabled = true;
+    $('#bulk-stop').hidden = false;
+    const status = (t) => { if (!closed) $('#bulk-status').textContent = t; };
+    const started = Date.now();
+    try {
+      const out = await scanFeatures({
+        term, f, kind, isCancelled: () => stopped || closed,
+        onProgress: (p) => {
+          if (p.phase === 'listing') status(`Listing ${fmtN(p.total)} records…`);
+          else if (p.phase === 'proteins') status(`Fetching ${fmtN(p.count)} proteins…`);
+          else {
+            const left = Math.round((Date.now() - started) / p.scanned * (p.total - p.scanned) / 60000);
+            status(`Record ${fmtN(p.scanned)} of ${fmtN(p.total)} · ${fmtN(p.found)} features found · about ${left} min left`);
+          }
+        },
+      });
+      if (closed) return;
+      if (!out.records.length) throw new Error('No sequences were found for this search.');
+      saveFile(`features_${kind.v}_${new Date().toISOString().slice(0, 10)}.fasta`, toFasta(out.records));
+      $('#modal').close();
+      toast(`Downloaded ${fmtN(out.records.length)} sequences from ${fmtN(out.scanned)} of ${fmtN(out.total)} records${out.failed ? `, ${out.failed} unreadable` : ''}${out.truncated ? `; capped at the first ${fmtN(MAX_DOWNLOAD)} records` : ''}.`);
+    } catch (err) {
+      status(err.message);
+      $('#bulk-form button[type=submit]').disabled = false;
+      $('#bulk-stop').hidden = true;
+    }
+  });
 }
 
 // NCBI turns a free-text organism name into ("X"[Organism] OR x[All Fields]), which
