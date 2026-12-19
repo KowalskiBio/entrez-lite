@@ -3708,10 +3708,15 @@ let msaRun = 0;
 
 function openMsa(db, items) {
   const kinds = SEQ_KINDS[db].filter((k) => k.type);
+  const hasType = (t) => kinds.some((k) => k.type === t);
   const email = Settings.get('email');
   openModal(`Align · ${fmtN(items.length)} ${dbLabel(db)} record${items.length === 1 ? '' : 's'}`, `
     <form id="msa-form" class="settings">
-      <fieldset><legend>Sequences to align</legend>${seqKindRadios(kinds)}
+      <fieldset><legend>Align as</legend>
+        <label class="check"><input type="radio" name="type" value="dna"${hasType('dna') ? '' : ' disabled'}> Nucleotides (DNA/RNA)</label>
+        <label class="check"><input type="radio" name="type" value="protein"${hasType('protein') ? '' : ' disabled'}> Proteins</label>
+      </fieldset>
+      <fieldset><legend>Sequences</legend><div id="msa-kinds"></div>
         ${db === 'gene' ? '<p class="muted small">For mRNA and protein, the first RefSeq entry of each gene is used.</p>' : ''}</fieldset>
       <fieldset><legend>Method</legend>
         <label class="check"><input type="radio" name="method" value="browser" checked> In this browser <span class="muted">(private, up to ${MSA_LIMITS.maxSeqs} sequences)</span></label>
@@ -3730,6 +3735,15 @@ function openMsa(db, items) {
   const stale = () => mine !== msaRun || !dlg.open;
   dlg.addEventListener('close', () => { dlg.classList.remove('wide'); msaRun++; }, { once: true });
   const form = $('#msa-form');
+  // The sources on offer follow the chosen type.
+  const drawKinds = () => {
+    const t = new FormData(form).get('type');
+    $('#msa-kinds').innerHTML = seqKindRadios(kinds.filter((k) => k.type === t));
+  };
+  const firstType = hasType('dna') ? 'dna' : 'protein';
+  $(`#msa-form [name=type][value=${firstType}]`).checked = true;
+  drawKinds();
+  form.addEventListener('change', (e) => { if (e.target.name === 'type') drawKinds(); });
   const ebi = () => new FormData(form).get('method') !== 'browser';
   form.addEventListener('change', () => { $('#msa-email').hidden = $('#msa-note').hidden = !ebi(); });
   const status = (t) => { $('#msa-status').textContent = t; };
@@ -3754,6 +3768,9 @@ function openMsa(db, items) {
       const { records, skipped } = await fetchSequences(db, items, kind, { firstOnly: true, onProgress: (d, t) => status(`Fetching sequences… ${d} of ${t}`) });
       if (isCancelled()) throw new Error('Cancelled');
       if (records.length < 2) throw new Error('Fewer than two sequences came back, so there is nothing to align.');
+      if (method === 'browser' && records.length > MSA_LIMITS.maxSeqs) {
+        throw new Error(`${fmtN(records.length)} sequences came back (records with many genes give one per gene). The in-browser aligner takes up to ${MSA_LIMITS.maxSeqs}; choose full sequences, fewer records, or an EBI method.`);
+      }
       let aligned;
       if (method === 'browser') {
         status('Aligning…');
